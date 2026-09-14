@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+data/~$*.xlsx
+
+# Open-Meteo raw cache (regenerable via weather.fetch, idempotent)
+data/raw/weather/
+
+# Pipeline output (regenerable via `python -m weather.build`)
+data/processed/
