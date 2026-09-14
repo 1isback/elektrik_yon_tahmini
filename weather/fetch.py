@@ -88,7 +88,24 @@ class RateLimitError(Exception):
 
 
 class OpenMeteoError(Exception):
-    """Raised on any other non-retryable-by-default API error."""
+    """Raised on a transient API error (5xx, malformed payload); retryable."""
+
+
+class OpenMeteoClientError(Exception):
+    """Raised on a 4xx API error other than 429 (e.g. bad date range).
+
+    Deliberately NOT a subclass of OpenMeteoError / retried by
+    `_request_year`'s tenacity decorator: retrying an invalid request with
+    the exact same parameters will only fail the same way five times over,
+    burning ~30s of backoff for nothing.
+    """
+
+
+# ERA5 archive data lags behind real time; requesting an end_date too close
+# to "now" gets a 400 from the API (observed: "end_date is out of allowed
+# range from 1940-01-01 to <today>", but even a same-day end_date can 400
+# before that day's data has finished processing). Stay a week behind.
+ARCHIVE_AVAILABILITY_LAG_DAYS = 7
 
 
 def _cache_path(endpoint_name: str, site_type: str, site: str, year: int) -> Path:
@@ -130,25 +147,35 @@ def _get_with_rate_limit_wait(url: str, params: dict) -> requests.Response:
 def _request_year(
     endpoint_url: str, lat: float, lon: float, year: int, variables: list[str]
 ) -> dict:
-    start = f"{year}-01-01"
-    end = f"{year}-12-31"
+    start = date(year, 1, 1)
+    end = date(year, 12, 31)
+    if endpoint_url == ARCHIVE:
+        max_end = date.today() - timedelta(days=ARCHIVE_AVAILABILITY_LAG_DAYS)
+        end = min(end, max_end)
+        if end < start:
+            raise OpenMeteoClientError(
+                f"Requested year {year} is entirely within the ERA5 availability lag "
+                f"(no data before {max_end.isoformat()})."
+            )
     params = {
         "latitude": lat,
         "longitude": lon,
-        "start_date": start,
-        "end_date": end,
+        "start_date": start.isoformat(),
+        "end_date": end.isoformat(),
         "hourly": ",".join(variables),
         "timezone": "UTC",
     }
     response = _get_with_rate_limit_wait(endpoint_url, params)
-    if response.status_code != 200:
-        raise OpenMeteoError(
+    if response.status_code == 200:
+        payload = response.json()
+        if "hourly" not in payload:
+            raise OpenMeteoError(f"Unexpected payload from {endpoint_url}: {payload}")
+        return payload
+    if 400 <= response.status_code < 500:
+        raise OpenMeteoClientError(
             f"{endpoint_url} returned {response.status_code}: {response.text[:500]}"
         )
-    payload = response.json()
-    if "hourly" not in payload:
-        raise OpenMeteoError(f"Unexpected payload from {endpoint_url}: {payload}")
-    return payload
+    raise OpenMeteoError(f"{endpoint_url} returned {response.status_code}: {response.text[:500]}")
 
 
 def _payload_to_frame(payload: dict, variables: list[str]) -> pd.DataFrame:
