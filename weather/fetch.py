@@ -134,7 +134,25 @@ def _is_rate_limited(response: requests.Response) -> bool:
         "429 rate limited, waiting 60s (attempt %d/30)...", retry_state.attempt_number
     ),
 )
+@retry(
+    retry=retry_if_exception_type(requests.RequestException),
+    wait=wait_exponential(multiplier=1, min=1, max=30),
+    stop=stop_after_attempt(5),
+    reraise=True,
+    before_sleep=lambda retry_state: logger.warning(
+        "Connection error, retrying (attempt %d/5): %s",
+        retry_state.attempt_number,
+        retry_state.outcome.exception(),
+    ),
+)
 def _get_with_rate_limit_wait(url: str, params: dict) -> requests.Response:
+    """GET with retry for both transient connection errors (exponential
+    backoff, 5 attempts) and HTTP 429 (fixed 60s wait, 30 attempts). Used
+    both by _request_year (per site-year fetch) and directly by
+    _forecast_date_available (the archive-start binary search probe) --
+    both need protection against a transient DNS/connection blip, not just
+    against rate limiting.
+    """
     response = requests.get(url, params=params, timeout=60)
     if _is_rate_limited(response):
         raise RateLimitError(f"429 from {url}")
