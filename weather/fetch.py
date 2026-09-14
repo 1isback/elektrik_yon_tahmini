@@ -15,8 +15,10 @@ Design:
   - One HTTP request per (site, year). Each response is cached to
     data/raw/weather/{endpoint}_{site}_{year}.parquet. If that file already
     exists, the API is never called again for it (idempotent).
-  - tenacity-based retry: exponential backoff, up to 5 attempts. A 429
-    response waits 60s before retrying regardless of attempt count.
+  - tenacity-based retry, layered: transient connection errors and invalid
+    responses get exponential backoff (up to 10 attempts at the
+    _request_year level, 5 at the raw-GET level below it); HTTP 429 gets a
+    fixed 60s wait, up to 30 attempts.
   - A fixed 200ms sleep between requests, and a tqdm progress bar over the
     (site, year) work list.
 """
@@ -162,8 +164,13 @@ def _get_with_rate_limit_wait(url: str, params: dict) -> requests.Response:
 @retry(
     retry=retry_if_exception_type((requests.RequestException, OpenMeteoError)),
     wait=wait_exponential(multiplier=1, min=1, max=30),
-    stop=stop_after_attempt(5),
+    stop=stop_after_attempt(10),
     reraise=True,
+    before_sleep=lambda retry_state: logger.warning(
+        "_request_year transient failure, retrying (attempt %d/10): %s",
+        retry_state.attempt_number,
+        retry_state.outcome.exception(),
+    ),
 )
 def _request_year(
     endpoint_url: str, lat: float, lon: float, year: int, variables: list[str]
