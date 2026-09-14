@@ -91,9 +91,13 @@ class OpenMeteoError(Exception):
     """Raised on any other non-retryable-by-default API error."""
 
 
-def _cache_path(endpoint_name: str, site: str, year: int) -> Path:
+def _cache_path(endpoint_name: str, site_type: str, site: str, year: int) -> Path:
+    # site_type is part of the key because site names repeat across tables
+    # (e.g. "Izmir"/"Diger" appear in more than one of WIND/SOLAR/LOAD/HYDRO
+    # SITES with different coordinates and variable sets); keying on name
+    # alone would let a wind-site cache file be served for a solar request.
     safe_site = site.replace(" ", "_")
-    return RAW_DIR / f"{endpoint_name}_{safe_site}_{year}.parquet"
+    return RAW_DIR / f"{endpoint_name}_{site_type}_{safe_site}_{year}.parquet"
 
 
 def _endpoint_name(endpoint_url: str) -> str:
@@ -159,6 +163,7 @@ def _payload_to_frame(payload: dict, variables: list[str]) -> pd.DataFrame:
 
 def fetch_site_year(
     endpoint_url: str,
+    site_type: str,
     site: str,
     lat: float,
     lon: float,
@@ -169,7 +174,7 @@ def fetch_site_year(
     """Fetch (or load from cache) one site-year of hourly weather data."""
     endpoint_name = _endpoint_name(endpoint_url)
     RAW_DIR.mkdir(parents=True, exist_ok=True)
-    cache_file = _cache_path(endpoint_name, site, year)
+    cache_file = _cache_path(endpoint_name, site_type, site, year)
 
     if cache_file.exists() and not force:
         return pd.read_parquet(cache_file)
@@ -183,6 +188,7 @@ def fetch_site_year(
 
 def fetch_sites(
     endpoint_url: str,
+    site_type: str,
     sites: dict[str, dict[str, float]],
     variables: list[str],
     start_year: int,
@@ -190,6 +196,11 @@ def fetch_sites(
     force: bool = False,
 ) -> dict[str, pd.DataFrame]:
     """Fetch all (site, year) combinations for a site table, concatenated per site.
+
+    `site_type` (e.g. "wind"/"solar"/"load"/"hydro") is part of the cache
+    key: site names repeat across WIND_SITES/SOLAR_SITES/LOAD_SITES/
+    HYDRO_SITES with different coordinates and variable sets, so caching on
+    name alone would serve the wrong table's data.
 
     Returns {site_name: DataFrame} with one row per hour across [start_year, end_year].
     """
@@ -199,10 +210,10 @@ def fetch_sites(
         for site in sites
         for year in range(start_year, end_year + 1)
     ]
-    for site, year in tqdm(work, desc=f"fetch {_endpoint_name(endpoint_url)}"):
+    for site, year in tqdm(work, desc=f"fetch {site_type}/{_endpoint_name(endpoint_url)}"):
         coord = sites[site]
         df = fetch_site_year(
-            endpoint_url, site, coord["lat"], coord["lon"], year, variables, force=force
+            endpoint_url, site_type, site, coord["lat"], coord["lon"], year, variables, force=force
         )
         results[site].append(df)
     return {
