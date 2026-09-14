@@ -128,8 +128,11 @@ def _is_rate_limited(response: requests.Response) -> bool:
 @retry(
     retry=retry_if_exception_type(RateLimitError),
     wait=wait_fixed(60),
-    stop=stop_after_attempt(5),
+    stop=stop_after_attempt(30),
     reraise=True,
+    before_sleep=lambda retry_state: logger.warning(
+        "429 rate limited, waiting 60s (attempt %d/30)...", retry_state.attempt_number
+    ),
 )
 def _get_with_rate_limit_wait(url: str, params: dict) -> requests.Response:
     response = requests.get(url, params=params, timeout=60)
