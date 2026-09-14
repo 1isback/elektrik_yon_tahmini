@@ -195,7 +195,18 @@ def _request_year(
     }
     response = _get_with_rate_limit_wait(endpoint_url, params)
     if response.status_code == 200:
-        payload = response.json()
+        try:
+            payload = response.json()
+        except ValueError as e:
+            # Observed in practice: Open-Meteo can return HTTP 200 with a
+            # plain-text backend error instead of JSON, e.g. "Unexpected
+            # error while streaming data: allEndpointsUnavailable" -- a
+            # transient server-side outage, not a malformed request. Raise
+            # as OpenMeteoError (retryable) with the actual body so it's
+            # diagnosable from the log instead of a bare JSONDecodeError.
+            raise OpenMeteoError(
+                f"{endpoint_url} returned 200 with a non-JSON body: {response.text[:200]!r}"
+            ) from e
         if "hourly" not in payload:
             raise OpenMeteoError(f"Unexpected payload from {endpoint_url}: {payload}")
         return payload
