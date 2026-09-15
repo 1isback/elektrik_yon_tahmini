@@ -136,10 +136,58 @@ def fetch_kgup_v1(start_date: date, end_date: date, force: bool = False) -> pd.D
     indexed (TR local). Field names (gunes, akarsu, toplam, ...) match this
     project's *_ilk_kgup columns almost exactly (verified: r=1.0 against
     every already-populated *_ilk_kgup column).
+
+    IMPORTANT: this "first version" KGÜP was not published as a separate
+    report before some date in H2 2022 (probed: still all-zero as of
+    2022-06-01, real data by 2023-01-01; the exact cutover date is not
+    pinned down). Before that date the API returns every field as a
+    literal 0, not an empty response -- toplam (total generation) being
+    exactly 0 for a real hour is physically impossible, so any row where
+    it's 0 is treated as "no data" and nulled out here rather than fed
+    downstream as if the whole country generated nothing that hour.
     """
-    return _add_datetime_column(_fetch_chunked("kgup-v1", start_date, end_date, force=force))
+    df = _add_datetime_column(_fetch_chunked("kgup-v1", start_date, end_date, force=force))
+    if "toplam" in df.columns:
+        no_data = df["toplam"] == 0
+        value_cols = [c for c in df.columns if c not in ("date", "time", "Datetime")]
+        df.loc[no_data, value_cols] = pd.NA
+    return df
 
 
 def fetch_load_plan(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
     """Hourly next-day load forecast (the `lep` column), Datetime-indexed (TR local)."""
     return _add_datetime_column(_fetch_chunked("load-plan", start_date, end_date, force=force))
+
+
+def fetch_kgup(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+    """Hourly final-version KGÜP by fuel/source (same field names as
+    fetch_kgup_v1), Datetime-indexed (TR local). Maps to this project's
+    *_son_kgup columns -- verified r=1.0, exact match against every
+    already-populated one. Verified with real (nonzero) data back to
+    2020-01-01, but the same all-zero-means-no-data guard as
+    fetch_kgup_v1 is applied here too, defensively.
+    """
+    df = _add_datetime_column(_fetch_chunked("kgup", start_date, end_date, force=force))
+    if "toplam" in df.columns:
+        no_data = df["toplam"] == 0
+        value_cols = [c for c in df.columns if c not in ("date", "time", "Datetime")]
+        df.loc[no_data, value_cols] = pd.NA
+    return df
+
+
+def fetch_rt_cons(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+    """Hourly realized consumption (the `consumption` column), Datetime-
+    indexed (TR local). Maps to this project's Tuketim column -- verified
+    exact match against already-populated rows.
+    """
+    return _add_datetime_column(_fetch_chunked("rt-cons", start_date, end_date, force=force))
+
+
+def fetch_bpm_up(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+    """Hourly Balancing Power Market up-regulation instructions, including
+    the `net` column (net regulation instruction quantity), Datetime-
+    indexed (TR local). Maps to this project's NetTalimat column --
+    verified exact match against already-populated rows (bpm-down's `net`
+    field is identical; either service works).
+    """
+    return _add_datetime_column(_fetch_chunked("bpm-up", start_date, end_date, force=force))
