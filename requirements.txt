@@ -4,3 +4,5 @@ pyarrow
 tenacity
 tqdm
 eptr2
+holidays
+hijridate
