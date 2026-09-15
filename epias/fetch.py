@@ -1,0 +1,125 @@
+"""EPİAŞ Şeffaflık Platformu (Transparency Platform) client, via the eptr2
+package, chunked (<=90 days per call -- the API rejects ranges over 3
+months) and cached.
+
+Two services are used:
+  - "rt-gen" (Gerçekleşen Üretim / Real-Time Generation): hourly generation
+    by fuel/source, used to backfill the *_urt columns.
+  - "load-plan" (Yük Tahmin Planı / Load Forecast Plan): next-day hourly
+    consumption forecast, used to backfill Tahmin_Tuketim.
+
+Credentials: read from a .env file at the repo root (epias_user_name /
+epias_password, matching what's already there from the Open-Meteo setup)
+or the EPTR_USERNAME / EPTR_PASSWORD env vars eptr2 itself expects. Never
+hardcoded. IMPORTANT: EPTR2 is always constructed with use_dotenv=False --
+eptr2's own dotenv loader was observed corrupting this project's .env file
+(appending a stray non-KEY=VALUE line after a successful login, which then
+made its own parser crash on the next run). We pass credentials directly
+as constructor arguments instead, sidestepping it touching .env at all.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date, timedelta
+from pathlib import Path
+
+import pandas as pd
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+
+logger = logging.getLogger(__name__)
+
+RAW_DIR = Path("data/raw/epias")
+ENV_FILE = Path(".env")
+
+MAX_DAYS_PER_CALL = 90
+
+
+def load_epias_credentials() -> tuple[str, str]:
+    if ENV_FILE.exists():
+        env = {}
+        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            env[key.strip().lower()] = value.strip().strip('"').strip("'")
+        username = env.get("epias_user_name") or env.get("eptr_username")
+        password = env.get("epias_password") or env.get("eptr_password")
+        if username and password:
+            return username, password
+    raise RuntimeError(
+        "No EPİAŞ credentials found. Add epias_user_name=... and epias_password=... "
+        "to a .env file at the repo root."
+    )
+
+
+def _get_client():
+    from eptr2 import EPTR2  # imported lazily so this module is importable without eptr2 installed
+
+    username, password = load_epias_credentials()
+    return EPTR2(username=username, password=password, use_dotenv=False)
+
+
+def _date_chunks(start_date: date, end_date: date, max_days: int = MAX_DAYS_PER_CALL) -> list[tuple[date, date]]:
+    chunks = []
+    chunk_start = start_date
+    while chunk_start <= end_date:
+        chunk_end = min(chunk_start + timedelta(days=max_days - 1), end_date)
+        chunks.append((chunk_start, chunk_end))
+        chunk_start = chunk_end + timedelta(days=1)
+    return chunks
+
+
+@retry(
+    retry=retry_if_exception_type(Exception),
+    wait=wait_exponential(multiplier=1, min=2, max=30),
+    stop=stop_after_attempt(5),
+    reraise=True,
+    before_sleep=lambda retry_state: logger.warning(
+        "EPİAŞ call transient failure, retrying (attempt %d/5): %s",
+        retry_state.attempt_number,
+        retry_state.outcome.exception(),
+    ),
+)
+def _call(eptr, service_key: str, start_date: date, end_date: date) -> pd.DataFrame:
+    return eptr.call(service_key, start_date=str(start_date), end_date=str(end_date))
+
+
+def _fetch_chunked(service_key: str, start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    eptr = None
+    frames = []
+    for chunk_start, chunk_end in _date_chunks(start_date, end_date):
+        cache_file = RAW_DIR / f"{service_key}_{chunk_start.isoformat()}_{chunk_end.isoformat()}.parquet"
+        if cache_file.exists() and not force:
+            frames.append(pd.read_parquet(cache_file))
+            continue
+        if eptr is None:
+            eptr = _get_client()
+        df = _call(eptr, service_key, chunk_start, chunk_end)
+        df.to_parquet(cache_file, index=False)
+        frames.append(df)
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def _add_datetime_column(df: pd.DataFrame) -> pd.DataFrame:
+    # EPİAŞ genuinely has no data for some individual days (observed: a
+    # single day's load-plan can come back as a fully empty, columnless
+    # DataFrame) -- not a bug in our request, just a real gap on their
+    # side. Return an empty-but-well-formed frame instead of KeyError'ing
+    # on the missing "date" column.
+    if df.empty or "date" not in df.columns:
+        return pd.DataFrame({"Datetime": pd.Series(dtype="datetime64[ns]")})
+    df["Datetime"] = pd.to_datetime(df["date"]).dt.tz_localize(None)
+    return df
+
+
+def fetch_rt_gen(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+    """Hourly realized generation by fuel/source, Datetime-indexed (TR local)."""
+    return _add_datetime_column(_fetch_chunked("rt-gen", start_date, end_date, force=force))
+
+
+def fetch_load_plan(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+    """Hourly next-day load forecast (the `lep` column), Datetime-indexed (TR local)."""
+    return _add_datetime_column(_fetch_chunked("load-plan", start_date, end_date, force=force))

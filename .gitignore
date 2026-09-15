@@ -3,10 +3,14 @@ __pycache__/
 *.pyc
 data/~$*.xlsx
 .env
+.eptr2-tgt
 .claude/scheduled_tasks.lock
 
 # Open-Meteo raw cache (regenerable via weather.fetch, idempotent)
 data/raw/weather/
+
+# EPİAŞ raw cache (regenerable via epias.fetch, idempotent)
+data/raw/epias/
 
 # Pipeline output (regenerable via `python -m weather.build`)
 data/processed/
