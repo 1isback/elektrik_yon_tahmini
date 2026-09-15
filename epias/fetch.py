@@ -21,6 +21,7 @@ as constructor arguments instead, sidestepping it touching .env at all.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -73,11 +74,11 @@ def _date_chunks(start_date: date, end_date: date, max_days: int = MAX_DAYS_PER_
 
 @retry(
     retry=retry_if_exception_type(Exception),
-    wait=wait_exponential(multiplier=1, min=2, max=30),
-    stop=stop_after_attempt(5),
+    wait=wait_exponential(multiplier=2, min=5, max=90),
+    stop=stop_after_attempt(8),
     reraise=True,
     before_sleep=lambda retry_state: logger.warning(
-        "EPİAŞ call transient failure, retrying (attempt %d/5): %s",
+        "EPİAŞ call transient failure, retrying (attempt %d/8): %s",
         retry_state.attempt_number,
         retry_state.outcome.exception(),
     ),
@@ -87,6 +88,12 @@ def _call(eptr, service_key: str, start_date: date, end_date: date) -> pd.DataFr
 
 
 def _fetch_chunked(service_key: str, start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+    """Chunked + cached fetch. A short sleep after every real (non-cached)
+    API call keeps well under EPİAŞ's observed 80 req/min throttle -- the
+    dataset's full 2020-2026 range needs ~25 chunks per service, and
+    running several services back-to-back without pacing was seen to
+    exhaust the retry budget on 429s (see git history around FAZ 7).
+    """
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     eptr = None
     frames = []
@@ -100,6 +107,7 @@ def _fetch_chunked(service_key: str, start_date: date, end_date: date, force: bo
         df = _call(eptr, service_key, chunk_start, chunk_end)
         df.to_parquet(cache_file, index=False)
         frames.append(df)
+        time.sleep(1.0)
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
@@ -112,6 +120,13 @@ def _add_datetime_column(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty or "date" not in df.columns:
         return pd.DataFrame({"Datetime": pd.Series(dtype="datetime64[ns]")})
     df["Datetime"] = pd.to_datetime(df["date"]).dt.tz_localize(None)
+    # EPİAŞ has been observed to return one whole day duplicated verbatim
+    # within an otherwise-correct chunk (seen: anc-sf-qty 2025-04-30, all
+    # 24 hours repeated twice with identical values) -- a data-quality
+    # quirk on their side, not a second real record. Drop exact dupes by
+    # Datetime, keeping the first, so downstream reindex() never sees
+    # duplicate labels.
+    df = df.drop_duplicates(subset="Datetime", keep="first")
     return df
 
 
@@ -205,6 +220,38 @@ def fetch_system_direction(start_date: date, end_date: date, force: bool = False
     surplus = negative NetTalimat = YAT needed).
     """
     return _add_datetime_column(_fetch_chunked("smp-dir", start_date, end_date, force=force))
+
+
+def fetch_dam_clearing(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+    """Hourly GOP (day-ahead market) matched bid/offer volume (MWh),
+    Datetime-indexed (TR local). Day-ahead-published, same safety as PTF.
+    """
+    return _add_datetime_column(_fetch_chunked("dam-clearing", start_date, end_date, force=force))
+
+
+def fetch_dam_volume(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+    """Hourly GOP day-ahead market trade volume (TL, monetary), Datetime-
+    indexed (TR local). Day-ahead-published, same safety as PTF.
+    """
+    return _add_datetime_column(_fetch_chunked("dam-volume", start_date, end_date, force=force))
+
+
+def fetch_gip_wap(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+    """Hourly GIP (intraday market) volume-weighted average price (TL/MWh),
+    Datetime-indexed (TR local). Unlike GOP/PTF, GIP trades continuously up
+    to near real-time, so this reflects information NOT known a day ahead
+    -- always lag before use (see src/external_feats.py).
+    """
+    return _add_datetime_column(_fetch_chunked("wap", start_date, end_date, force=force))
+
+
+def fetch_ancillary(service_key: str, start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+    """Hourly ancillary-services (Yan Hizmetler) data for one of the four
+    primary/secondary frequency capacity services: "anc-pf-qty" (primary
+    volume), "anc-pfk" (primary price), "anc-sf-qty" (secondary volume),
+    "anc-sfk" (secondary price). Datetime-indexed (TR local).
+    """
+    return _add_datetime_column(_fetch_chunked(service_key, start_date, end_date, force=force))
 
 
 def fetch_bpm_up(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
