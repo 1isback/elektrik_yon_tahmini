@@ -16,11 +16,13 @@ neither replaces the other):
     tier, or for a fully paid run when the free tier's shared pool is
     degraded (both situations were hit in practice building this pipeline).
 
-The FORECAST (historical-forecast-api) endpoint used in an earlier version
-of this module -- to build "what would have been forecast at the time"
-weather-error features -- has been dropped per updated requirements. That
-code is kept below, commented out, for reference; it is unused. Dropping it
-also removes the wx_error feature set from weather.aggregate's output.
+A third tier, "forecast", uses the FORECAST (historical-forecast-api)
+endpoint -- archived operational NWP runs ("what would have been
+forecast at the time"), as opposed to ARCHIVE's ERA5 reanalysis ("what
+actually happened"). It is used ONLY to compute weather-forecast-error
+features (see weather.aggregate.aggregate_wx_error); the primary
+wind_cf_proxy/solar_cf_proxy/temp_pw etc. columns stay ERA5-based as
+before. See find_forecast_archive_start() near the bottom of this file.
 
 Design:
   - Always request timezone=UTC from the API, then shift +3h in pandas to
@@ -236,16 +238,21 @@ def _get_with_rate_limit_wait(url: str, params: dict) -> requests.Response:
 def _request_range(
     lat: float, lon: float, start_date: date, end_date: date, variables: list[str], tier: str = "free"
 ) -> dict:
-    if tier not in ("free", "customer"):
-        raise ValueError(f"tier must be 'free' or 'customer', got {tier!r}")
+    if tier not in ("free", "customer", "forecast"):
+        raise ValueError(f"tier must be 'free', 'customer', or 'forecast', got {tier!r}")
 
-    max_end = date.today() - timedelta(days=ARCHIVE_AVAILABILITY_LAG_DAYS)
-    end_date = min(end_date, max_end)
-    if end_date < start_date:
-        raise OpenMeteoClientError(
-            f"Requested range is entirely within the ERA5 availability lag "
-            f"(no data before {max_end.isoformat()})."
-        )
+    if tier in ("free", "customer"):
+        # The ERA5 availability lag is specific to the reanalysis archive;
+        # the forecast endpoint has its own (unclamped here -- if a request
+        # is too recent it will surface as a normal 4xx/empty response
+        # rather than something we need to pre-empt).
+        max_end = date.today() - timedelta(days=ARCHIVE_AVAILABILITY_LAG_DAYS)
+        end_date = min(end_date, max_end)
+        if end_date < start_date:
+            raise OpenMeteoClientError(
+                f"Requested range is entirely within the ERA5 availability lag "
+                f"(no data before {max_end.isoformat()})."
+            )
     params = {
         "latitude": lat,
         "longitude": lon,
@@ -265,6 +272,8 @@ def _request_range(
     if tier == "customer":
         url = CUSTOMER_ARCHIVE
         params["apikey"] = load_customer_api_key()
+    elif tier == "forecast":
+        url = FORECAST
     else:
         url = ARCHIVE
 
@@ -361,47 +370,57 @@ def fetch_sites(
 
 
 # ---------------------------------------------------------------------------
-# Dropped per updated requirements: FORECAST (historical-forecast-api)
-# support, used only to compute weather-forecast-error features. Kept here,
-# commented out, purely as a reference for the request shape and the
-# archive-start binary search, in case a future revision reinstates it.
+# Reinstated: FORECAST (historical-forecast-api), used ONLY to compute
+# weather-forecast-error features (wind_cf_wx_error etc. in
+# weather.aggregate.aggregate_wx_error) -- archived operational NWP runs,
+# i.e. "what would have been forecast at the time", as opposed to ARCHIVE's
+# ERA5 reanalysis ("what actually happened"). Uses the SAME single-request-
+# per-site-per-range fetch path as ARCHIVE (fetch_sites/fetch_site_range
+# with tier="forecast") rather than the old per-year loop this project used
+# before switching to whole-range requests -- no separate fetch loop here.
 # ---------------------------------------------------------------------------
-#
-# FORECAST = "https://historical-forecast-api.open-meteo.com/v1/forecast"
-#
-# def find_forecast_archive_start(
-#     probe_lat: float = 39.93,
-#     probe_lon: float = 32.86,
-#     earliest_candidate: date = date(2015, 1, 1),
-#     latest_candidate: date = date(2022, 12, 31),
-# ) -> date:
-#     """Binary-search the earliest date the FORECAST endpoint has data for."""
-#     probe_date = date(2019, 1, 1)
-#     if _forecast_date_available(probe_lat, probe_lon, probe_date):
-#         latest_candidate = probe_date
-#     else:
-#         earliest_candidate = probe_date + timedelta(days=1)
-#     lo, hi = earliest_candidate, latest_candidate
-#     if not _forecast_date_available(probe_lat, probe_lon, hi):
-#         raise OpenMeteoError(f"FORECAST endpoint has no data even at upper bound {hi}.")
-#     while lo < hi:
-#         mid = lo + (hi - lo) // 2
-#         if _forecast_date_available(probe_lat, probe_lon, mid):
-#             hi = mid
-#         else:
-#             lo = mid + timedelta(days=1)
-#     return lo
-#
-# def _forecast_date_available(lat: float, lon: float, day: date) -> bool:
-#     params = {
-#         "latitude": lat, "longitude": lon,
-#         "start_date": day.isoformat(), "end_date": day.isoformat(),
-#         "hourly": "temperature_2m", "timezone": "UTC",
-#     }
-#     response = _get_with_rate_limit_wait(FORECAST, params)
-#     if response.status_code != 200:
-#         return False
-#     payload = response.json()
-#     times = payload.get("hourly", {}).get("time", [])
-#     values = payload.get("hourly", {}).get("temperature_2m", [])
-#     return len(times) > 0 and any(v is not None for v in values)
+
+FORECAST = "https://historical-forecast-api.open-meteo.com/v1/forecast"
+
+
+def find_forecast_archive_start(
+    probe_lat: float = 39.93,
+    probe_lon: float = 32.86,
+    earliest_candidate: date = date(2015, 1, 1),
+    latest_candidate: date = date(2022, 12, 31),
+) -> date:
+    """Binary-search the earliest date the FORECAST endpoint has data for.
+
+    Verified in this project: returns 2016-12-31.
+    """
+    probe_date = date(2019, 1, 1)
+    if _forecast_date_available(probe_lat, probe_lon, probe_date):
+        latest_candidate = probe_date
+    else:
+        earliest_candidate = probe_date + timedelta(days=1)
+    lo, hi = earliest_candidate, latest_candidate
+    if not _forecast_date_available(probe_lat, probe_lon, hi):
+        raise OpenMeteoError(f"FORECAST endpoint has no data even at upper bound {hi}.")
+    while lo < hi:
+        mid = lo + (hi - lo) // 2
+        if _forecast_date_available(probe_lat, probe_lon, mid):
+            hi = mid
+        else:
+            lo = mid + timedelta(days=1)
+    logger.info("FORECAST endpoint archive starts at %s.", lo)
+    return lo
+
+
+def _forecast_date_available(lat: float, lon: float, day: date) -> bool:
+    params = {
+        "latitude": lat, "longitude": lon,
+        "start_date": day.isoformat(), "end_date": day.isoformat(),
+        "hourly": "temperature_2m", "timezone": "UTC",
+    }
+    response = _get_with_rate_limit_wait(FORECAST, params)
+    if response.status_code != 200:
+        return False
+    payload = response.json()
+    times = payload.get("hourly", {}).get("time", [])
+    values = payload.get("hourly", {}).get("temperature_2m", [])
+    return len(times) > 0 and any(v is not None for v in values)

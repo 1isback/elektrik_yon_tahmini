@@ -6,13 +6,16 @@ CLI:
         --input data/processed/dataset.parquet \\
         --output data/processed/dataset_wx.parquet
 
-Uses only the Historical Weather (ARCHIVE) endpoint -- see weather.fetch's
-module docstring. No API key is used or required. Each site is fetched in a
-single request covering the whole date range, not one request per year;
-weather.aggregate's wx-error feature set (which compared ARCHIVE against a
-second FORECAST fetch) is consequently not produced by this pipeline
-anymore -- aggregate_wx_error still exists in weather/aggregate.py but is
-unused here.
+Primary features (wind_cf_proxy, solar_cf_proxy, temp_pw, etc.) come from
+the Historical Weather (ARCHIVE) endpoint -- see weather.fetch's module
+docstring. No API key is required for that (an optional paid "customer"
+tier also exists). By default (--no-wx-error to disable) this also fetches
+FORECAST (archived NWP) for wind/solar/load and adds wind_cf_wx_error/
+solar_cf_wx_error/temp_pw_wx_error and their lag/rolling derivatives as
+ADDITIONAL columns -- see weather.aggregate.aggregate_wx_error and
+build_weather_features()'s docstring. Each site is fetched in a single
+request covering the whole date range, not one request per year, for
+either endpoint.
 
 Notes on the existing dataset used in this project:
   - The merged dataset actually ships as data/birlesik_veriseti.csv (";"
@@ -39,6 +42,7 @@ from weather.aggregate import (
     aggregate_load,
     aggregate_solar,
     aggregate_wind,
+    aggregate_wx_error,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -116,7 +120,11 @@ def _fetch_and_aggregate_domain(
 
 
 def build_weather_features(
-    start: pd.Timestamp, end: pd.Timestamp, train_end: pd.Timestamp | None, tier: str = "free"
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    train_end: pd.Timestamp | None,
+    tier: str = "free",
+    include_wx_error: bool = True,
 ) -> pd.DataFrame:
     """Fetch + aggregate all weather features for [start, end] from the
     ARCHIVE (ERA5 reanalysis) endpoint, combined into one feature frame
@@ -137,6 +145,14 @@ def build_weather_features(
     +3h shift, requesting exactly [start, end] in UTC would leave the first
     3 local hours of `start` missing; fetching from one day earlier and
     trimming back to [start, end] avoids that.
+
+    `include_wx_error`: also fetch FORECAST (archived NWP, tier="forecast",
+    always the free endpoint -- no customer-forecast tier exists) for
+    wind/solar/load and add wind_cf_wx_error/solar_cf_wx_error/
+    temp_pw_wx_error and their lag/rolling derivatives (see
+    weather.aggregate.aggregate_wx_error). These are ADDITIONAL columns;
+    the existing ERA5-based wind_cf_proxy/solar_cf_proxy/temp_pw etc. are
+    unchanged and stay in the output exactly as before.
     """
     fetch_start_date = (start - pd.Timedelta(days=1)).date()
     fetch_end_date = end.date()
@@ -156,6 +172,31 @@ def build_weather_features(
     )
 
     features = wind.join(solar).join(load).join(hydro)
+
+    if include_wx_error:
+        forecast_floor = fetch.find_forecast_archive_start()
+        if fetch_start_date < forecast_floor:
+            logger.warning(
+                "FORECAST endpoint has no coverage before %s; requested range starts %s. "
+                "wx_error columns will be NaN before %s.",
+                forecast_floor, fetch_start_date, forecast_floor,
+            )
+        logger.info("Fetching+aggregating FORECAST (archived NWP) domains for wx_error features")
+        wind_fcst = _fetch_and_aggregate_domain(
+            "wind", coords.WIND_SITES, "wind", fetch_start_date, fetch_end_date, "forecast", aggregate_wind
+        )
+        solar_fcst = _fetch_and_aggregate_domain(
+            "solar", coords.SOLAR_SITES, "solar", fetch_start_date, fetch_end_date, "forecast", aggregate_solar
+        )
+        load_fcst = _fetch_and_aggregate_domain(
+            "load", coords.LOAD_SITES, "load", fetch_start_date, fetch_end_date, "forecast", aggregate_load,
+            train_end=train_end,
+        )
+        era5_combined = wind.join(solar).join(load)
+        fcst_combined = wind_fcst.join(solar_fcst).join(load_fcst)
+        wx_error = aggregate_wx_error(era5_combined, fcst_combined)
+        features = features.join(wx_error)
+
     features = features.loc[(features.index >= start) & (features.index <= end)]
     return features
 
@@ -203,13 +244,14 @@ def run(
     end: pd.Timestamp,
     train_end: pd.Timestamp | None,
     tier: str = "free",
+    include_wx_error: bool = True,
 ) -> None:
     logger.info("Reading existing dataset from %s", input_path)
     dataset = _read_dataset(input_path)
     dataset = _rename_existing_weather_columns(dataset)
     n_rows_before = len(dataset)
 
-    weather = build_weather_features(start, end, train_end, tier=tier)
+    weather = build_weather_features(start, end, train_end, tier=tier, include_wx_error=include_wx_error)
     weather_columns = list(weather.columns)
     weather = weather.reset_index().rename(columns={"index": "Datetime"})
 
@@ -257,13 +299,19 @@ def main() -> None:
         "some sites (each tier has its own on-disk cache, so this never reuses free-tier "
         "cached data).",
     )
+    parser.add_argument(
+        "--no-wx-error",
+        action="store_true",
+        help="Skip fetching FORECAST and computing wind_cf_wx_error/solar_cf_wx_error/"
+        "temp_pw_wx_error and their derivatives (on by default).",
+    )
     args = parser.parse_args()
 
     start = pd.Timestamp(args.start)
     end = pd.Timestamp(args.end) + pd.Timedelta(hours=23)
     train_end = pd.Timestamp(args.train_end) if args.train_end else end
 
-    run(args.input, args.output, start, end, train_end, tier=args.tier)
+    run(args.input, args.output, start, end, train_end, tier=args.tier, include_wx_error=not args.no_wx_error)
 
 
 if __name__ == "__main__":
