@@ -5,10 +5,9 @@ CLI:
     python -m epias.backfill --input data/birlesik_veriseti.csv \\
         --output data/birlesik_veriseti.csv
 
-Scope: all 14 *_urt columns plus Tahmin_Tuketim. NOT touched: gunes_ilk_kgup
-(a different data category -- KGÜP plan, not realized generation -- not
-covered by any of the services used here; excluded by explicit
-instruction).
+Scope: all 14 *_urt columns, all 14 *_ilk_kgup columns, and Tahmin_Tuketim
+(effectively the whole dataset -- *_son_kgup columns have no nulls to
+begin with, so there's nothing to backfill there).
   - Tahmin_Tuketim, from EPİAŞ's load-plan service (`lep` field). Verified
     against existing non-null rows: exact match.
   - 12 of the 14 *_urt columns, from EPİAŞ's rt-gen service (licensed-plant
@@ -20,6 +19,11 @@ instruction).
     telemetry only). rt-gen's `sun` alone undercounted gunes_urt by ~95%
     mean relative error initially; adding ren-ul-gen's `gunes` field closed
     most of that gap.
+  - *_ilk_kgup columns (in practice only gunes_ilk_kgup has nulls: 2023-2025
+    entirely, present from 2026 on), from EPİAŞ's kgup-v1 service (KGÜP
+    first version / Final Daily Production Program, first version). Field
+    names match this project's *_ilk_kgup columns almost exactly and
+    verified at r=1.0 against every already-populated one.
 
 Column mapping (URT_COLUMN_MAP below) was derived empirically, not
 guessed: for each candidate EPİAŞ field, Pearson r and mean relative error
@@ -55,7 +59,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from epias.fetch import fetch_load_plan, fetch_rt_gen, fetch_unlicensed_gen
+from epias.fetch import fetch_kgup_v1, fetch_load_plan, fetch_rt_gen, fetch_unlicensed_gen
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -81,9 +85,24 @@ URT_COLUMN_MAP = {
     "toplam_urt": ["total", "ul_toplam"],
 }
 
-# Excluded: gunes_ilk_kgup is a different data category (KGÜP plan, not
-# realized generation), not covered by rt-gen or ren-ul-gen at all.
-EXCLUDED_COLUMNS = ["gunes_ilk_kgup"]
+# Target *_ilk_kgup column -> kgup-v1 field. Field names match almost
+# exactly; verified r=1.0 against every already-populated column.
+KGUP_COLUMN_MAP = {
+    "akarsu_ilk_kgup": ["akarsu"],
+    "barajli_ilk_kgup": ["barajli"],
+    "biokutle_ilk_kgup": ["biokutle"],
+    "diger_ilk_kgup": ["diger"],
+    "dogalgaz_ilk_kgup": ["dogalgaz"],
+    "fuelOil_ilk_kgup": ["fuelOil"],
+    "gunes_ilk_kgup": ["gunes"],
+    "ithalKomur_ilk_kgup": ["ithalKomur"],
+    "jeotermal_ilk_kgup": ["jeotermal"],
+    "linyit_ilk_kgup": ["linyit"],
+    "nafta_ilk_kgup": ["nafta"],
+    "ruzgar_ilk_kgup": ["ruzgar"],
+    "tasKomur_ilk_kgup": ["tasKomur"],
+    "toplam_ilk_kgup": ["toplam"],
+}
 
 LOAD_FORECAST_COLUMN = "Tahmin_Tuketim"
 
@@ -114,56 +133,37 @@ def _fetch_merged_generation(start_date, end_date) -> pd.DataFrame:
     return licensed.join(unlicensed, how="outer")
 
 
-def _backfill_urt_columns(df: pd.DataFrame) -> pd.DataFrame:
-    target_cols = list(URT_COLUMN_MAP)
+def _backfill_columns(df: pd.DataFrame, column_map: dict[str, list[str]], fetch_fn, label: str) -> pd.DataFrame:
+    """Shared backfill logic: for each `df` column in `column_map`, fill only
+    its currently-null cells from the sum of the mapped field(s) in
+    `fetch_fn(start_date, end_date)`'s response, fetched once for the
+    combined null date range (with a buffer) across all of column_map.
+    """
+    target_cols = list(column_map)
     null_mask = df[target_cols].isna().any(axis=1)
     if not null_mask.any():
-        logger.info("No nulls found in any of the %d target *_urt columns.", len(target_cols))
+        logger.info("No nulls found in any of the %d target %s columns.", len(target_cols), label)
         return df
 
     null_dates = df.loc[null_mask, "DatetimeSaat"]
     start_date = null_dates.min().date() - timedelta(days=QUERY_BUFFER_DAYS)
     end_date = null_dates.max().date() + timedelta(days=QUERY_BUFFER_DAYS)
     logger.info(
-        "Fetching EPİAŞ rt-gen + ren-ul-gen for %s to %s to backfill %d null rows across %d columns",
-        start_date, end_date, null_mask.sum(), len(target_cols),
+        "Fetching EPİAŞ %s for %s to %s to backfill %d null rows across %d columns",
+        label, start_date, end_date, null_mask.sum(), len(target_cols),
     )
-    epias = _fetch_merged_generation(start_date, end_date)
+    epias = fetch_fn(start_date, end_date)
 
     df = df.set_index("DatetimeSaat")
-    for col, epias_fields in URT_COLUMN_MAP.items():
+    for col, epias_fields in column_map.items():
         epias_series = epias.reindex(columns=epias_fields).sum(axis=1, min_count=1)
         before_null = df[col].isna().sum()
         df[col] = df[col].fillna(epias_series)
         after_null = df[col].isna().sum()
         logger.info(
-            "  %-15s filled %d/%d nulls (%d remain, no EPİAŞ data for those hours)",
+            "  %-18s filled %d/%d nulls (%d remain, no EPİAŞ data for those hours)",
             col, before_null - after_null, before_null, after_null,
         )
-    return df.reset_index().rename(columns={"index": "DatetimeSaat"})
-
-
-def _backfill_load_forecast(df: pd.DataFrame) -> pd.DataFrame:
-    null_mask = df[LOAD_FORECAST_COLUMN].isna()
-    if not null_mask.any():
-        logger.info("No nulls found in %s.", LOAD_FORECAST_COLUMN)
-        return df
-
-    null_dates = df.loc[null_mask, "DatetimeSaat"]
-    start_date = null_dates.min().date() - timedelta(days=QUERY_BUFFER_DAYS)
-    end_date = null_dates.max().date() + timedelta(days=QUERY_BUFFER_DAYS)
-    logger.info("Fetching EPİAŞ load-plan for %s to %s to backfill %s", start_date, end_date, LOAD_FORECAST_COLUMN)
-    epias = fetch_load_plan(start_date, end_date).set_index("Datetime")
-
-    df = df.set_index("DatetimeSaat")
-    before_null = df[LOAD_FORECAST_COLUMN].isna().sum()
-    lep = epias["lep"] if "lep" in epias.columns else pd.Series(dtype=float)
-    df[LOAD_FORECAST_COLUMN] = df[LOAD_FORECAST_COLUMN].fillna(lep)
-    after_null = df[LOAD_FORECAST_COLUMN].isna().sum()
-    logger.info(
-        "  %-15s filled %d/%d nulls (%d remain)",
-        LOAD_FORECAST_COLUMN, before_null - after_null, before_null, after_null,
-    )
     return df.reset_index().rename(columns={"index": "DatetimeSaat"})
 
 
@@ -172,8 +172,13 @@ def run(input_path: Path, output_path: Path) -> None:
     df = _read_dataset(input_path)
     n_rows_before = len(df)
 
-    df = _backfill_load_forecast(df)
-    df = _backfill_urt_columns(df)
+    df = _backfill_columns(
+        df, {LOAD_FORECAST_COLUMN: ["lep"]}, lambda s, e: fetch_load_plan(s, e).set_index("Datetime"), "load-plan"
+    )
+    df = _backfill_columns(df, URT_COLUMN_MAP, _fetch_merged_generation, "rt-gen + ren-ul-gen")
+    df = _backfill_columns(
+        df, KGUP_COLUMN_MAP, lambda s, e: fetch_kgup_v1(s, e).set_index("Datetime"), "kgup-v1"
+    )
 
     assert len(df) == n_rows_before, f"Row count changed: {n_rows_before} -> {len(df)}"
 

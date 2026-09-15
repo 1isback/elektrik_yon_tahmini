@@ -130,6 +130,16 @@ def fetch_unlicensed_gen(start_date: date, end_date: date, force: bool = False) 
     return _add_datetime_column(_fetch_chunked("ren-ul-gen", start_date, end_date, force=force))
 
 
+def fetch_kgup_v1(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+    """Hourly first-version KGÜP (Kesinlesmis Gunluk Uretim Plani / Final
+    Daily Production Program, first version) by fuel/source, Datetime-
+    indexed (TR local). Field names (gunes, akarsu, toplam, ...) match this
+    project's *_ilk_kgup columns almost exactly (verified: r=1.0 against
+    every already-populated *_ilk_kgup column).
+    """
+    return _add_datetime_column(_fetch_chunked("kgup-v1", start_date, end_date, force=force))
+
+
 def fetch_load_plan(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
     """Hourly next-day load forecast (the `lep` column), Datetime-indexed (TR local)."""
     return _add_datetime_column(_fetch_chunked("load-plan", start_date, end_date, force=force))
