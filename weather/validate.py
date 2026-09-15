@@ -59,7 +59,28 @@ NEW_WEATHER_COLUMNS = [
 ]
 
 
-def check_wind_correlation(df: pd.DataFrame) -> float | None:
+def _log_per_year_correlation(df: pd.DataFrame, proxy_col: str, realized_col: str, datetime_col: str) -> None:
+    """Break a pooled correlation down by year.
+
+    A proxy (bounded 0-1 capacity factor, weather-only) correlated against a
+    realized MW column can look weak when pooled across years where
+    installed capacity changed a lot (e.g. Turkey's solar fleet grew
+    substantially 2020-2026): the proxy's scale doesn't track capacity
+    growth, so pooling dilutes an otherwise-fine within-year relationship.
+    This is a diagnostic to tell that apart from an actual weighting
+    problem in weather/coords.py -- if every year individually clears the
+    threshold, the pooled dip is a capacity-growth artifact, not a bug.
+    """
+    year = pd.DatetimeIndex(df[datetime_col]).year
+    for y, sub in df.groupby(year):
+        valid = sub[[proxy_col, realized_col]].dropna()
+        if len(valid) < 100:
+            continue
+        r = valid[proxy_col].corr(valid[realized_col])
+        logger.info("     %d: r = %.4f (n=%d)", y, r, len(valid))
+
+
+def check_wind_correlation(df: pd.DataFrame, datetime_col: str = "Datetime") -> float | None:
     if "ruzgar_urt" not in df.columns or "wind_cf_proxy" not in df.columns:
         logger.warning("1) SKIPPED: ruzgar_urt or wind_cf_proxy column missing.")
         return None
@@ -72,14 +93,20 @@ def check_wind_correlation(df: pd.DataFrame) -> float | None:
     )
     if corr < WIND_CORR_THRESHOLD:
         logger.warning(
-            "   -> Below threshold: wind site weighting (weather/coords.py WIND_SITES) "
-            "likely does not track real installed-capacity geography well enough. "
-            "Replace the approximate weights with real per-plant capacity data."
+            "   -> Below threshold overall. Per-year breakdown (a pooled dip with every "
+            "year individually above threshold usually means capacity growth over the "
+            "period is diluting the pooled correlation, not a weighting problem):"
+        )
+        _log_per_year_correlation(df, "wind_cf_proxy", "ruzgar_urt", datetime_col)
+        logger.warning(
+            "   -> If individual years are ALSO below threshold, wind site weighting "
+            "(weather/coords.py WIND_SITES) likely does not track real installed-capacity "
+            "geography well enough. Replace the approximate weights with real per-plant data."
         )
     return corr
 
 
-def check_solar_correlation(df: pd.DataFrame) -> float | None:
+def check_solar_correlation(df: pd.DataFrame, datetime_col: str = "Datetime") -> float | None:
     if "gunes_urt" not in df.columns or "solar_cf_proxy" not in df.columns:
         logger.warning("2) SKIPPED: gunes_urt or solar_cf_proxy column missing.")
         return None
@@ -92,9 +119,15 @@ def check_solar_correlation(df: pd.DataFrame) -> float | None:
     )
     if corr < SOLAR_CORR_THRESHOLD:
         logger.warning(
-            "   -> Below threshold: solar site weighting (weather/coords.py SOLAR_SITES) "
-            "likely does not track real installed-capacity geography well enough. "
-            "Replace the approximate weights with real per-plant capacity data."
+            "   -> Below threshold overall. Per-year breakdown (a pooled dip with every "
+            "year individually above threshold usually means capacity growth over the "
+            "period is diluting the pooled correlation, not a weighting problem):"
+        )
+        _log_per_year_correlation(df, "solar_cf_proxy", "gunes_urt", datetime_col)
+        logger.warning(
+            "   -> If individual years are ALSO below threshold, solar site weighting "
+            "(weather/coords.py SOLAR_SITES) likely does not track real installed-capacity "
+            "geography well enough. Replace the approximate weights with real per-plant data."
         )
     return corr
 
@@ -151,8 +184,8 @@ def run(dataset_path: Path) -> dict:
     logger.info("=== weather.validate: %s (%d rows) ===\n", dataset_path, len(df))
 
     results = {
-        "wind_corr": check_wind_correlation(df),
-        "solar_corr": check_solar_correlation(df),
+        "wind_corr": check_wind_correlation(df, datetime_col),
+        "solar_corr": check_solar_correlation(df, datetime_col),
         "solar_night_max_abs": check_solar_zero_at_night(df, datetime_col),
         "temp_pw_monthly": print_seasonal_temp_profile(df, datetime_col),
         "describe": print_new_column_describe(df),
