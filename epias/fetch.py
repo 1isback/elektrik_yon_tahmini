@@ -116,8 +116,18 @@ def _add_datetime_column(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def fetch_rt_gen(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
-    """Hourly realized generation by fuel/source, Datetime-indexed (TR local)."""
+    """Hourly realized generation by fuel/source (licensed plants), Datetime-indexed (TR local)."""
     return _add_datetime_column(_fetch_chunked("rt-gen", start_date, end_date, force=force))
+
+
+def fetch_unlicensed_gen(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+    """Hourly YEKDEM unlicensed (license-exempt / rooftop etc.) generation by
+    source, Datetime-indexed (TR local). Turkey's official *_urt totals for
+    gunes/toplam combine this with fetch_rt_gen's licensed-only figures --
+    rt-gen alone undercounts gunes_urt by roughly the size of this table
+    (see epias/backfill.py's module docstring for the empirical check).
+    """
+    return _add_datetime_column(_fetch_chunked("ren-ul-gen", start_date, end_date, force=force))
 
 
 def fetch_load_plan(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:

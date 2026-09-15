@@ -5,28 +5,40 @@ CLI:
     python -m epias.backfill --input data/birlesik_veriseti.csv \\
         --output data/birlesik_veriseti.csv
 
-Scope (per explicit user instruction -- solar and the dependent total are
-deliberately left alone):
+Scope: all 14 *_urt columns plus Tahmin_Tuketim. NOT touched: gunes_ilk_kgup
+(a different data category -- KGÜP plan, not realized generation -- not
+covered by any of the services used here; excluded by explicit
+instruction).
   - Tahmin_Tuketim, from EPİAŞ's load-plan service (`lep` field). Verified
     against existing non-null rows: exact match.
-  - 12 of the 14 *_urt columns, from EPİAŞ's rt-gen service. NOT touched:
-    gunes_urt and toplam_urt (by instruction), and gunes_ilk_kgup is a
-    different data category (KGÜP plan, not realized generation) that was
-    also explicitly excluded.
+  - 12 of the 14 *_urt columns, from EPİAŞ's rt-gen service (licensed-plant
+    realized generation) alone.
+  - gunes_urt and toplam_urt ALSO need EPİAŞ's ren-ul-gen service
+    (YEKDEM unlicensed/license-exempt generation, e.g. rooftop solar) added
+    in: this dataset's gunes_urt/toplam_urt include unlicensed generation,
+    which rt-gen's `sun`/`total` fields do not (rt-gen is licensed-plant
+    telemetry only). rt-gen's `sun` alone undercounted gunes_urt by ~95%
+    mean relative error initially; adding ren-ul-gen's `gunes` field closed
+    most of that gap.
 
 Column mapping (URT_COLUMN_MAP below) was derived empirically, not
 guessed: for each candidate EPİAŞ field, Pearson r and mean relative error
 were computed against a week of ALREADY-POPULATED rows in this dataset.
-11 columns matched a single EPİAŞ field near-exactly (r=0.89-0.997);
-diger_urt required summing three EPİAŞ fields (asphaltiteCoal + lng +
-wasteheat, r=0.991) to match. gunes_urt vs EPİAŞ's `sun` field only
-reached r=0.91 with ~95% mean relative error, and toplam_urt vs `total`
-only r=0.91 -- both far too poor to backfill reliably, which is exactly
-why the user excluded them.
+11 columns matched a single rt-gen field near-exactly (r=0.89-0.997);
+diger_urt required summing three rt-gen fields (asphaltiteCoal + lng +
+wasteheat, r=0.991). gunes_urt = rt-gen's sun + ren-ul-gen's gunes reaches
+r=0.957 (mean relative error dropped from ~95% using sun alone to ~27%);
+toplam_urt = rt-gen's total + ren-ul-gen's toplam reaches r=0.971. These
+last two are noticeably less tight than the other 12 -- ren-ul-gen's
+unlicensed-generation figures appear to be a distribution-company estimate
+rather than real-time telemetry (its solar field never reaches exactly
+zero overnight, unlike physical generation), so treat newly-filled
+gunes_urt/toplam_urt cells as a good-but-imperfect estimate, not
+telemetry-grade like the other 12 columns.
 
 Values from EPİAŞ vs. this dataset's own historical values for the SAME
-already-populated hours differ by a few percent on average (a few tens to
-a few hundred, e.g. dogalgaz_urt ~3.7% mean relative, ruzgar_urt ~2.3%),
+already-populated hours differ by a few percent on average for the 12
+tight columns (e.g. dogalgaz_urt ~3.7% mean relative, ruzgar_urt ~2.3%),
 consistent with EPİAŞ's generation data being revised over time between a
 preliminary read and final settlement. This is normal for this data
 source, not a mapping error, and only affects newly-filled (previously
@@ -43,13 +55,15 @@ from pathlib import Path
 
 import pandas as pd
 
-from epias.fetch import fetch_load_plan, fetch_rt_gen
+from epias.fetch import fetch_load_plan, fetch_rt_gen, fetch_unlicensed_gen
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
 
-# Target column -> EPİAŞ rt-gen field(s) to sum. Empirically verified (see
-# module docstring); NOT a guess.
+# Target column -> field(s) to sum, from the merged rt-gen + ren-ul-gen
+# frame built in _fetch_merged_generation() (unlicensed fields prefixed
+# "ul_" there to avoid name collisions). Empirically verified (see module
+# docstring); NOT a guess.
 URT_COLUMN_MAP = {
     "akarsu_urt": ["river"],
     "barajli_urt": ["dammedHydro"],
@@ -57,18 +71,19 @@ URT_COLUMN_MAP = {
     "diger_urt": ["asphaltiteCoal", "lng", "wasteheat"],
     "dogalgaz_urt": ["naturalGas"],
     "fuelOil_urt": ["fueloil"],
+    "gunes_urt": ["sun", "ul_gunes"],
     "ithalKomur_urt": ["importCoal"],
     "jeotermal_urt": ["geothermal"],
     "linyit_urt": ["lignite"],
     "nafta_urt": ["naphta"],
     "ruzgar_urt": ["wind"],
     "tasKomur_urt": ["blackCoal"],
+    "toplam_urt": ["total", "ul_toplam"],
 }
 
-# Deliberately excluded per user instruction: gunes_urt, toplam_urt (poor
-# EPİAŞ field match anyway, see module docstring) and gunes_ilk_kgup (a
-# different data category, not covered by rt-gen at all).
-EXCLUDED_COLUMNS = ["gunes_urt", "toplam_urt", "gunes_ilk_kgup"]
+# Excluded: gunes_ilk_kgup is a different data category (KGÜP plan, not
+# realized generation), not covered by rt-gen or ren-ul-gen at all.
+EXCLUDED_COLUMNS = ["gunes_ilk_kgup"]
 
 LOAD_FORECAST_COLUMN = "Tahmin_Tuketim"
 
@@ -91,6 +106,14 @@ def _write_dataset(df: pd.DataFrame, path: Path) -> None:
     df.to_csv(path, sep=";", index=False)
 
 
+def _fetch_merged_generation(start_date, end_date) -> pd.DataFrame:
+    """rt-gen (licensed) joined with ren-ul-gen (unlicensed, "ul_"-prefixed)."""
+    licensed = fetch_rt_gen(start_date, end_date).set_index("Datetime")
+    unlicensed = fetch_unlicensed_gen(start_date, end_date).set_index("Datetime")
+    unlicensed = unlicensed.add_prefix("ul_")
+    return licensed.join(unlicensed, how="outer")
+
+
 def _backfill_urt_columns(df: pd.DataFrame) -> pd.DataFrame:
     target_cols = list(URT_COLUMN_MAP)
     null_mask = df[target_cols].isna().any(axis=1)
@@ -102,10 +125,10 @@ def _backfill_urt_columns(df: pd.DataFrame) -> pd.DataFrame:
     start_date = null_dates.min().date() - timedelta(days=QUERY_BUFFER_DAYS)
     end_date = null_dates.max().date() + timedelta(days=QUERY_BUFFER_DAYS)
     logger.info(
-        "Fetching EPİAŞ rt-gen for %s to %s to backfill %d null rows across %d columns",
+        "Fetching EPİAŞ rt-gen + ren-ul-gen for %s to %s to backfill %d null rows across %d columns",
         start_date, end_date, null_mask.sum(), len(target_cols),
     )
-    epias = fetch_rt_gen(start_date, end_date).set_index("Datetime")
+    epias = _fetch_merged_generation(start_date, end_date)
 
     df = df.set_index("DatetimeSaat")
     for col, epias_fields in URT_COLUMN_MAP.items():
