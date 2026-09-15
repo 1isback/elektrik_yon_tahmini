@@ -150,7 +150,11 @@ def aggregate_solar(sites: dict[str, pd.DataFrame], weights: dict[str, dict[str,
     for _, sub in key.groupby("hour"):
         sub_sorted = sub.sort_index()
         clearsky_series.loc[sub_sorted.index] = sub_sorted["ghi"].rolling(30, min_periods=1).max().values
-    out["clearsky_index_cw"] = (out["ghi_cw"] / clearsky_series.replace(0, np.nan)).clip(upper=1.5)
+    # 0/0 at night (no sunlight expected, no clear-sky max either) is
+    # undefined, not missing -- fill with 0 rather than leaving NaN so the
+    # column has no gaps for model training (this is a real ~41% of hours,
+    # every night, not a data quality issue).
+    out["clearsky_index_cw"] = (out["ghi_cw"] / clearsky_series.replace(0, np.nan)).clip(upper=1.5).fillna(0.0)
 
     _, disp = _weighted_mean_and_std(ghi, weights)
     out["solar_dispersion"] = disp
@@ -184,7 +188,10 @@ def aggregate_load(
     out["cdd_roll24"] = out["cdd"].rolling(24, min_periods=1).sum()
     out["cdd_roll72"] = out["cdd"].rolling(72, min_periods=1).sum()
 
-    out["temp_pw_diff_24h"] = out["temp_pw"].diff(24)
+    # The first 24h of the whole fetched series have no 24h-prior value to
+    # diff against; treat "no history yet" as "no change" (0) rather than
+    # leaving a handful of NaN at the very start of the dataset.
+    out["temp_pw_diff_24h"] = out["temp_pw"].diff(24).fillna(0.0)
 
     # Seasonal normal computed ONLY from the training portion, keyed by
     # (month, day, hour) so no future information leaks into features used
