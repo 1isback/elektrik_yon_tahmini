@@ -183,6 +183,30 @@ def fetch_rt_cons(start_date: date, end_date: date, force: bool = False) -> pd.D
     return _add_datetime_column(_fetch_chunked("rt-cons", start_date, end_date, force=force))
 
 
+def fetch_ptf(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+    """Hourly Market Clearing Price / PTF (the `price` column, TL/MWh),
+    Datetime-indexed (TR local).
+    """
+    return _add_datetime_column(_fetch_chunked("mcp", start_date, end_date, force=force))
+
+
+def fetch_smf(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+    """Hourly System Marginal Price / SMF (the `systemMarginalPrice`
+    column, TL/MWh), Datetime-indexed (TR local).
+    """
+    return _add_datetime_column(_fetch_chunked("smp", start_date, end_date, force=force))
+
+
+def fetch_system_direction(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+    """Hourly system direction (`systemDirection`: Enerji Fazlasi/Acigi/
+    Dengede, `smpDirectionId`), Datetime-indexed (TR local). Maps to this
+    project's yal_yat: verified consistent with NetTalimat's sign (Enerji
+    Acigi/deficit = positive NetTalimat = YAL needed; Enerji Fazlasi/
+    surplus = negative NetTalimat = YAT needed).
+    """
+    return _add_datetime_column(_fetch_chunked("smp-dir", start_date, end_date, force=force))
+
+
 def fetch_bpm_up(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
     """Hourly Balancing Power Market up-regulation instructions, including
     the `net` column (net regulation instruction quantity), Datetime-
