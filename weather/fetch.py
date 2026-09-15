@@ -1,9 +1,20 @@
 """Open-Meteo client: per-site, whole-range, cached, retrying fetch.
 
 Only the Historical Weather (ARCHIVE) endpoint is used -- ERA5 reanalysis,
-available from ~1940 onward, finalized values:
+available from ~1940 onward, finalized values. Two tiers are supported,
+selectable per call (default "free"; both remain available side by side --
+neither replaces the other):
 
-    https://archive-api.open-meteo.com/v1/archive
+  - "free": https://archive-api.open-meteo.com/v1/archive -- no API key,
+    shared/best-effort backend pool. What every function defaults to.
+  - "customer": https://customer-archive-api.open-meteo.com/v1/archive --
+    Open-Meteo's paid tier, dedicated servers, requires an API key appended
+    as &apikey=... . The key is read from the OPEN_METEO_API_KEY env var or
+    the open_meteo_api_key entry in a .env file at the repo root (see
+    load_customer_api_key()) -- NEVER hardcode it in source. Useful to
+    backfill/re-fetch sites that failed or were incomplete under the free
+    tier, or for a fully paid run when the free tier's shared pool is
+    degraded (both situations were hit in practice building this pipeline).
 
 The FORECAST (historical-forecast-api) endpoint used in an earlier version
 of this module -- to build "what would have been forecast at the time"
@@ -35,6 +46,7 @@ Design:
 from __future__ import annotations
 
 import logging
+import os
 import time
 from datetime import date, timedelta
 from pathlib import Path
@@ -53,8 +65,10 @@ from tqdm import tqdm
 logger = logging.getLogger(__name__)
 
 ARCHIVE = "https://archive-api.open-meteo.com/v1/archive"
+CUSTOMER_ARCHIVE = "https://customer-archive-api.open-meteo.com/v1/archive"
 
 RAW_DIR = Path("data/raw/weather")
+ENV_FILE = Path(".env")
 
 REQUEST_SLEEP_SECONDS = 0.2
 
@@ -117,23 +131,65 @@ class OpenMeteoClientError(Exception):
 # before that day's data has finished processing). Stay a week behind.
 ARCHIVE_AVAILABILITY_LAG_DAYS = 7
 
-# No API key is used or required -- ARCHIVE is Open-Meteo's free,
-# non-commercial endpoint. There is nothing to authenticate: no key/auth
-# header is ever added to these requests.
+# For the free tier, no API key is used or required -- it's Open-Meteo's
+# free, non-commercial endpoint, no auth header of any kind.
+#
+# For the customer (paid) tier, an API key IS required, passed as an
+# `apikey` query parameter (never a header, per Open-Meteo's own scheme).
+# It must never be hardcoded here: load_customer_api_key() reads it from
+# the OPEN_METEO_API_KEY environment variable, falling back to a .env file
+# at the repo root (KEY=value or KEY="value" per line, matching the
+# `open_meteo_api_key` entry there) -- both of which are gitignored.
 
 
-def _cache_path(site_type: str, site: str, start_date: date, end_date: date) -> Path:
+def load_customer_api_key() -> str:
+    env_key = os.environ.get("OPEN_METEO_API_KEY")
+    if env_key:
+        return env_key
+    if ENV_FILE.exists():
+        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            if key.strip().lower() == "open_meteo_api_key":
+                return value.strip().strip('"').strip("'")
+    raise RuntimeError(
+        "No Open-Meteo customer API key found. Set OPEN_METEO_API_KEY or add "
+        "open_meteo_api_key=... to a .env file at the repo root."
+    )
+
+
+def _cache_path(tier: str, site_type: str, site: str, start_date: date, end_date: date) -> Path:
     # site_type is part of the key because site names repeat across tables
     # (e.g. "Izmir"/"Diger" appear in more than one of WIND/SOLAR/LOAD/HYDRO
-    # SITES with different coordinates and variable sets), and the date
-    # range is part of the key so a wider re-run doesn't silently reuse a
-    # narrower cached range.
+    # SITES with different coordinates and variable sets); the date range is
+    # part of the key so a wider re-run doesn't silently reuse a narrower
+    # cached range; tier is part of the key so switching tiers (e.g. to
+    # backfill a site that failed under the free tier) always makes a fresh
+    # request instead of serving the other tier's cached result.
     safe_site = site.replace(" ", "_")
-    return RAW_DIR / f"archive_{site_type}_{safe_site}_{start_date.isoformat()}_{end_date.isoformat()}.parquet"
+    return RAW_DIR / f"{tier}_{site_type}_{safe_site}_{start_date.isoformat()}_{end_date.isoformat()}.parquet"
 
 
 def _is_rate_limited(response: requests.Response) -> bool:
     return response.status_code == 429
+
+
+def _redact(text: str) -> str:
+    """Strip the customer API key out of a string before it reaches a log.
+
+    A connection error's message (e.g. urllib3's MaxRetryError) typically
+    embeds the full attempted URL, including query params -- for a
+    customer-tier request that means the apikey. Since 429/connection
+    retries log the exception on every attempt, that log line would
+    otherwise leak the key into the log file every time.
+    """
+    try:
+        key = load_customer_api_key()
+    except RuntimeError:
+        return text
+    return text.replace(key, "***") if key else text
 
 
 @retry(
@@ -153,7 +209,7 @@ def _is_rate_limited(response: requests.Response) -> bool:
     before_sleep=lambda retry_state: logger.warning(
         "Connection error, retrying (attempt %d/5): %s",
         retry_state.attempt_number,
-        retry_state.outcome.exception(),
+        _redact(str(retry_state.outcome.exception())),
     ),
 )
 def _get_with_rate_limit_wait(url: str, params: dict) -> requests.Response:
@@ -174,12 +230,15 @@ def _get_with_rate_limit_wait(url: str, params: dict) -> requests.Response:
     before_sleep=lambda retry_state: logger.warning(
         "_request_range transient failure, retrying (attempt %d/10): %s",
         retry_state.attempt_number,
-        retry_state.outcome.exception(),
+        _redact(str(retry_state.outcome.exception())),
     ),
 )
 def _request_range(
-    lat: float, lon: float, start_date: date, end_date: date, variables: list[str]
+    lat: float, lon: float, start_date: date, end_date: date, variables: list[str], tier: str = "free"
 ) -> dict:
+    if tier not in ("free", "customer"):
+        raise ValueError(f"tier must be 'free' or 'customer', got {tier!r}")
+
     max_end = date.today() - timedelta(days=ARCHIVE_AVAILABILITY_LAG_DAYS)
     end_date = min(end_date, max_end)
     if end_date < start_date:
@@ -195,7 +254,13 @@ def _request_range(
         "hourly": ",".join(variables),
         "timezone": "UTC",
     }
-    response = _get_with_rate_limit_wait(ARCHIVE, params)
+    if tier == "customer":
+        url = CUSTOMER_ARCHIVE
+        params["apikey"] = load_customer_api_key()
+    else:
+        url = ARCHIVE
+
+    response = _get_with_rate_limit_wait(url, params)
     if response.status_code == 200:
         try:
             payload = response.json()
@@ -207,14 +272,15 @@ def _request_range(
             # as OpenMeteoError (retryable) with the actual body so it's
             # diagnosable from the log instead of a bare JSONDecodeError.
             raise OpenMeteoError(
-                f"{ARCHIVE} returned 200 with a non-JSON body: {response.text[:200]!r}"
+                f"{url} returned 200 with a non-JSON body: {response.text[:200]!r}"
             ) from e
         if "hourly" not in payload:
-            raise OpenMeteoError(f"Unexpected payload from {ARCHIVE}: {payload}")
+            raise OpenMeteoError(f"Unexpected payload from {url}: {payload}")
         return payload
+    safe_text = _redact(response.text[:500])
     if 400 <= response.status_code < 500:
-        raise OpenMeteoClientError(f"{ARCHIVE} returned {response.status_code}: {response.text[:500]}")
-    raise OpenMeteoError(f"{ARCHIVE} returned {response.status_code}: {response.text[:500]}")
+        raise OpenMeteoClientError(f"{url} returned {response.status_code}: {safe_text}")
+    raise OpenMeteoError(f"{url} returned {response.status_code}: {safe_text}")
 
 
 def _payload_to_frame(payload: dict, variables: list[str]) -> pd.DataFrame:
@@ -235,16 +301,21 @@ def fetch_site_range(
     start_date: date,
     end_date: date,
     variables: list[str],
+    tier: str = "free",
     force: bool = False,
 ) -> pd.DataFrame:
-    """Fetch (or load from cache) one site's hourly weather for [start_date, end_date]."""
+    """Fetch (or load from cache) one site's hourly weather for [start_date, end_date].
+
+    `tier`: "free" (default, no key) or "customer" (paid, dedicated servers,
+    requires an API key -- see load_customer_api_key()).
+    """
     RAW_DIR.mkdir(parents=True, exist_ok=True)
-    cache_file = _cache_path(site_type, site, start_date, end_date)
+    cache_file = _cache_path(tier, site_type, site, start_date, end_date)
 
     if cache_file.exists() and not force:
         return pd.read_parquet(cache_file)
 
-    payload = _request_range(lat, lon, start_date, end_date, variables)
+    payload = _request_range(lat, lon, start_date, end_date, variables, tier=tier)
     df = _payload_to_frame(payload, variables)
     df.to_parquet(cache_file, index=False)
     time.sleep(REQUEST_SLEEP_SECONDS)
@@ -257,6 +328,7 @@ def fetch_sites(
     variables: list[str],
     start_date: date,
     end_date: date,
+    tier: str = "free",
     force: bool = False,
 ) -> dict[str, pd.DataFrame]:
     """Fetch the full [start_date, end_date] range for every site in a table.
@@ -264,15 +336,18 @@ def fetch_sites(
     `site_type` (e.g. "wind"/"solar"/"load"/"hydro") is part of the cache
     key: site names repeat across WIND_SITES/SOLAR_SITES/LOAD_SITES/
     HYDRO_SITES with different coordinates and variable sets, so caching on
-    name alone would serve the wrong table's data.
+    name alone would serve the wrong table's data. `tier` ("free" or
+    "customer") is also part of the cache key, so switching tiers always
+    fetches fresh rather than reusing the other tier's cache -- see
+    fetch_site_range.
 
     One request per site (not per site-year): returns {site_name: DataFrame}.
     """
     results: dict[str, pd.DataFrame] = {}
-    for site in tqdm(sites, desc=f"fetch {site_type}/archive"):
+    for site in tqdm(sites, desc=f"fetch {site_type}/{tier}"):
         coord = sites[site]
         results[site] = fetch_site_range(
-            site_type, site, coord["lat"], coord["lon"], start_date, end_date, variables, force=force
+            site_type, site, coord["lat"], coord["lon"], start_date, end_date, variables, tier=tier, force=force
         )
     return results
 

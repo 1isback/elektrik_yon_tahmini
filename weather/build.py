@@ -107,17 +107,30 @@ def _fetch_and_aggregate_domain(
     variable_key: str,
     start_date,
     end_date,
+    tier: str,
     aggregate_fn,
     **aggregate_kwargs,
 ) -> pd.DataFrame:
-    site_frames = fetch.fetch_sites(site_type, sites, fetch.VARIABLES[variable_key], start_date, end_date)
+    site_frames = fetch.fetch_sites(site_type, sites, fetch.VARIABLES[variable_key], start_date, end_date, tier=tier)
     return aggregate_fn(site_frames, sites, **aggregate_kwargs)
 
 
-def build_weather_features(start: pd.Timestamp, end: pd.Timestamp, train_end: pd.Timestamp | None) -> pd.DataFrame:
+def build_weather_features(
+    start: pd.Timestamp, end: pd.Timestamp, train_end: pd.Timestamp | None, tier: str = "free"
+) -> pd.DataFrame:
     """Fetch + aggregate all weather features for [start, end] from the
     ARCHIVE (ERA5 reanalysis) endpoint, combined into one feature frame
     keyed by Datetime.
+
+    `tier`: "free" (default, Open-Meteo's shared/non-commercial pool, no
+    API key) or "customer" (paid dedicated servers, needs an API key -- see
+    weather.fetch.load_customer_api_key()). Both remain fully supported;
+    this is a plain choice, not an automatic fallback -- picking "customer"
+    here always uses paid quota. It's the natural way to backfill/redo a
+    run where the free tier failed or was incomplete for some sites, since
+    the tier is part of the on-disk cache key (weather.fetch._cache_path),
+    so a "customer" run never reuses a "free" run's cached data or vice
+    versa.
 
     One request per site for the ENTIRE range (not one request per year --
     see weather.fetch's module docstring for why). Because of the UTC->TR
@@ -128,18 +141,18 @@ def build_weather_features(start: pd.Timestamp, end: pd.Timestamp, train_end: pd
     fetch_start_date = (start - pd.Timedelta(days=1)).date()
     fetch_end_date = end.date()
 
-    logger.info("Fetching+aggregating ARCHIVE (ERA5) domains %s to %s", fetch_start_date, fetch_end_date)
+    logger.info("Fetching+aggregating ARCHIVE (ERA5, tier=%s) domains %s to %s", tier, fetch_start_date, fetch_end_date)
     wind = _fetch_and_aggregate_domain(
-        "wind", coords.WIND_SITES, "wind", fetch_start_date, fetch_end_date, aggregate_wind
+        "wind", coords.WIND_SITES, "wind", fetch_start_date, fetch_end_date, tier, aggregate_wind
     )
     solar = _fetch_and_aggregate_domain(
-        "solar", coords.SOLAR_SITES, "solar", fetch_start_date, fetch_end_date, aggregate_solar
+        "solar", coords.SOLAR_SITES, "solar", fetch_start_date, fetch_end_date, tier, aggregate_solar
     )
     load = _fetch_and_aggregate_domain(
-        "load", coords.LOAD_SITES, "load", fetch_start_date, fetch_end_date, aggregate_load, train_end=train_end
+        "load", coords.LOAD_SITES, "load", fetch_start_date, fetch_end_date, tier, aggregate_load, train_end=train_end
     )
     hydro = _fetch_and_aggregate_domain(
-        "hydro", coords.HYDRO_SITES, "hydro", fetch_start_date, fetch_end_date, aggregate_hydro
+        "hydro", coords.HYDRO_SITES, "hydro", fetch_start_date, fetch_end_date, tier, aggregate_hydro
     )
 
     features = wind.join(solar).join(load).join(hydro)
@@ -183,13 +196,20 @@ def _interpolate_short_gaps(df: pd.DataFrame, weather_columns: list[str]) -> pd.
     return df.reset_index()
 
 
-def run(input_path: Path, output_path: Path, start: pd.Timestamp, end: pd.Timestamp, train_end: pd.Timestamp | None) -> None:
+def run(
+    input_path: Path,
+    output_path: Path,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    train_end: pd.Timestamp | None,
+    tier: str = "free",
+) -> None:
     logger.info("Reading existing dataset from %s", input_path)
     dataset = _read_dataset(input_path)
     dataset = _rename_existing_weather_columns(dataset)
     n_rows_before = len(dataset)
 
-    weather = build_weather_features(start, end, train_end)
+    weather = build_weather_features(start, end, train_end, tier=tier)
     weather_columns = list(weather.columns)
     weather = weather.reset_index().rename(columns={"index": "Datetime"})
 
@@ -226,13 +246,24 @@ def main() -> None:
         help="YYYY-MM-DD; last date treated as 'training data' for temp_pw_dev_from_normal "
         "(default: --end, i.e. no held-out period is excluded from the seasonal-normal calc)",
     )
+    parser.add_argument(
+        "--tier",
+        choices=["free", "customer"],
+        default="free",
+        help="Open-Meteo tier: 'free' (default, no key) or 'customer' (paid dedicated "
+        "servers, needs an API key -- see weather.fetch.load_customer_api_key). Both are "
+        "fully supported; 'customer' is a plain choice, not an automatic fallback, and is "
+        "the natural way to redo/backfill a run where 'free' failed or was incomplete for "
+        "some sites (each tier has its own on-disk cache, so this never reuses free-tier "
+        "cached data).",
+    )
     args = parser.parse_args()
 
     start = pd.Timestamp(args.start)
     end = pd.Timestamp(args.end) + pd.Timedelta(hours=23)
     train_end = pd.Timestamp(args.train_end) if args.train_end else end
 
-    run(args.input, args.output, start, end, train_end)
+    run(args.input, args.output, start, end, train_end, tier=args.tier)
 
 
 if __name__ == "__main__":
