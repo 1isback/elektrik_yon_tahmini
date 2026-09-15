@@ -12,6 +12,9 @@ data/raw/weather/
 # EPİAŞ raw cache (regenerable via epias.fetch, idempotent)
 data/raw/epias/
 
+# FX/commodity raw cache (regenerable via external.fetch, idempotent)
+data/raw/external/
+
 # Pipeline output (regenerable via `python -m weather.build`)
 data/processed/
 
