@@ -35,9 +35,47 @@ MUST_RUN = ["jeotermal", "biokutle", "akarsu"]
 # (see src/validate.py's leakage scan).
 LEAKY = ["Tuketim", "SMF", "NetTalimat", "yal_yat"] + [f"{s}_urt" for s in SOURCES]
 
+# Additional raw dataset columns excluded from features_X for reasons other
+# than LEAKY: redundant string duplicates of the Datetime index (Tarih/
+# Saat), *_ilk_kgup raw values (superseded by kgup_rev_*/has_ilk_kgup and
+# ~45% null pre-2023, see epias/backfill.py), y-side-only columns produced
+# by src/target_hist.py's 4a step, unlagged GIP/ancillary-services columns
+# (these are NOT confirmed day-ahead-known like PTF/GOP -- see
+# epias/fetch.py's fetch_gip_wap/fetch_ancillary docstrings -- so only
+# their src/external_feats.py *_lag24 derivatives are used as features),
+# and the TTF/coal/EUA placeholder columns (100% NaN, no free source found,
+# kept in dataset_full only for documentation -- see
+# external/add_fx_commodity_columns.py).
+NON_FEATURE_RAW_COLUMNS = (
+    ["Tarih", "Saat"]
+    + [f"{s}_ilk_kgup" for s in SOURCES]
+    + ["target_direction_binary", "target_direction_3class", "smf_ptf_spread"]
+    + ["gip_wap", "primary_reserve_volume", "primary_reserve_price", "secondary_reserve_volume", "secondary_reserve_price"]
+    + ["ttf_gas_eur_mwh", "api2_coal_usd_t", "eua_carbon_eur_t"]
+)
+
+# Target columns for targets_y.parquet -- never allowed into features_X.
+TARGET_COLUMNS = ["yal_yat", "target_direction_binary", "target_direction_3class", "NetTalimat", "smf_ptf_spread"]
+
 MIN_LAG_HOURS = 24
 
 DEFAULT_DATASET_PATH = Path("data/processed/dataset_wx.parquet")
+FULL_DATASET_PATH = Path("data/processed/dataset_full.parquet")
+FEATURES_PATH = Path("data/processed/features_X.parquet")
+TARGETS_PATH = Path("data/processed/targets_y.parquet")
+
+
+def compute_split(index: pd.DatetimeIndex, train_frac: float = 0.70, val_frac: float = 0.15):
+    """Chronological 70/15/15 split boundaries (train_end, val_end) as
+    Timestamps -- the last timestamp of the train/val blocks respectively.
+    Used consistently by both src/build.py (for weather's train_end, the
+    seasonal-normal cutover) and src/validate.py (for the actual split),
+    so the two never disagree about where "train" stops.
+    """
+    n = len(index)
+    train_end = index[int(n * train_frac) - 1]
+    val_end = index[int(n * (train_frac + val_frac)) - 1]
+    return train_end, val_end
 
 
 def load_base(path: Path | str = DEFAULT_DATASET_PATH, datetime_col: str = "Datetime") -> pd.DataFrame:
