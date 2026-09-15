@@ -6,17 +6,16 @@ data/~$*.xlsx
 .eptr2-tgt
 .claude/scheduled_tasks.lock
 
-# Open-Meteo raw cache (regenerable via weather.fetch, idempotent)
-data/raw/weather/
-
-# EPİAŞ raw cache (regenerable via epias.fetch, idempotent)
-data/raw/epias/
-
-# FX/commodity raw cache (regenerable via external.fetch, idempotent)
-data/raw/external/
-
-# Pipeline output (regenerable via `python -m weather.build`)
+# Raw per-source caches (Open-Meteo, EPİAŞ, FX/Brent -- all regenerable via
+# weather.fetch / epias.fetch / external.fetch, idempotent) and the built
+# pipeline output (regenerable via `python -m src.build`). None of this is
+# version-controlled -- see data/manifest.json below for how the model-
+# training scripts verify they have the right data instead.
+data/raw/
+data/interim/
 data/processed/
+*.parquet
+!data/manifest.json
 
 # Third-party reference dataset (Global Energy Monitor tracker, ~28MB) used
 # once to derive weather/coords.py's real capacity-weighted site tables.
@@ -24,3 +23,12 @@ data/processed/
 # hardcoded -- so it's kept locally but not version-controlled. Remove this
 # line (and `git add` it) if you want it tracked instead.
 data/santral koordinat/
+
+# Model-training infra (FAZ 1): local IDE state, experiment tracking,
+# trained model artifacts, logs -- all machine-local, none version-controlled.
+.idea/
+mlruns/
+checkpoints/
+*.pt
+*.pkl
+*.log

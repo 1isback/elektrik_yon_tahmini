@@ -16,9 +16,39 @@ series this project has as {source}_ilk_kgup / {source}_son_kgup /
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pandas as pd
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+def get_data_dir() -> Path:
+    """The directory holding the built parquet files (features_X, targets_y,
+    dataset_full), read from the DATA_DIR entry in .env. Deliberately has NO
+    silent default: this project moves between machines via USB rather than
+    git (see data/manifest.json / src/data_io.py), so a missing DATA_DIR
+    must fail loudly with instructions rather than quietly falling back to
+    a path that happens to be right on the machine this was written on and
+    wrong everywhere else.
+    """
+    data_dir = os.environ.get("DATA_DIR")
+    if not data_dir:
+        raise RuntimeError(
+            "DATA_DIR ortam degiskeni tanimli degil. Repo kokunde bir .env dosyasi "
+            "olusturup DATA_DIR=<parquet dosyalarinin oldugu klasor> ekleyin "
+            "(ornek icin .env.example'a bakin)."
+        )
+    path = Path(data_dir)
+    if not path.exists():
+        raise RuntimeError(
+            f"DATA_DIR bulunamadi: {path}. Veri klasorunu USB ile kopyalayip .env'deki "
+            "DATA_DIR yolunu guncelleyin."
+        )
+    return path
+
 
 SOURCES = [
     "toplam", "gunes", "ruzgar", "barajli", "akarsu", "dogalgaz",

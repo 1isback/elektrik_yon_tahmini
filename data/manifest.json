@@ -1,0 +1,25 @@
+{
+  "version": "v1",
+  "created": "2026-09-15",
+  "note": "FAZ 8 pipeline output: weather+calendar+kgup+target_hist+market+external features, 2020-01-01..2026-08-27",
+  "files": {
+    "features_X.parquet": {
+      "sha256": "218e6b2f8431f405ca69c34d3908e98c338b10a4f708e9918fa64dd640362762",
+      "rows": 58344,
+      "cols": 212,
+      "bytes": 55850345
+    },
+    "targets_y.parquet": {
+      "sha256": "5e1967912b723705e959c877545b7be3f271d02fd84755f6b72a746bf74fd287",
+      "rows": 58344,
+      "cols": 6,
+      "bytes": 1162067
+    },
+    "dataset_full.parquet": {
+      "sha256": "230ac84749a98b856ee7227a945a5dd697c7979e5eb2e7d6ee938c8de3dce449",
+      "rows": 58344,
+      "cols": 272,
+      "bytes": 69819779
+    }
+  }
+}
