@@ -1,10 +1,15 @@
-"""Open-Meteo client: per-site, per-year, cached, retrying fetch.
+"""Open-Meteo client: per-site, whole-range, cached, retrying fetch.
 
-Two endpoints are supported:
-  - ARCHIVE: ERA5 reanalysis, available from ~1940 onward, finalized values.
-  - FORECAST (historical-forecast-api): archived operational NWP forecasts,
-    used to build the "what would have been forecast at the time" features
-    that let us compute weather forecast error (see weather.aggregate).
+Only the Historical Weather (ARCHIVE) endpoint is used -- ERA5 reanalysis,
+available from ~1940 onward, finalized values:
+
+    https://archive-api.open-meteo.com/v1/archive
+
+The FORECAST (historical-forecast-api) endpoint used in an earlier version
+of this module -- to build "what would have been forecast at the time"
+weather-error features -- has been dropped per updated requirements. That
+code is kept below, commented out, for reference; it is unused. Dropping it
+also removes the wx_error feature set from weather.aggregate's output.
 
 Design:
   - Always request timezone=UTC from the API, then shift +3h in pandas to
@@ -12,15 +17,19 @@ Design:
     not observed DST since 2016, but relying on the API's tz database
     handling for historical dates is an avoidable source of off-by-one-hour
     bugs, so we do the fixed +3h shift ourselves instead.
-  - One HTTP request per (site, year). Each response is cached to
-    data/raw/weather/{endpoint}_{site}_{year}.parquet. If that file already
-    exists, the API is never called again for it (idempotent).
+  - ONE HTTP request per site, covering the entire [start_date, end_date]
+    range -- not one request per year. The archive API happily returns
+    years of hourly data in a single call, and fewer requests means less
+    exposure to Open-Meteo's free-tier rate limits and backend flakiness
+    (both observed in practice while building this pipeline). Each
+    response is cached to
+    data/raw/weather/{site_type}_{site}_{start}_{end}.parquet; if that file
+    already exists, the API is never called again for it (idempotent).
   - tenacity-based retry, layered: transient connection errors and invalid
-    responses get exponential backoff (up to 10 attempts at the
-    _request_year level, 5 at the raw-GET level below it); HTTP 429 gets a
+    responses get exponential backoff (up to 10 attempts); HTTP 429 gets a
     fixed 60s wait, up to 30 attempts.
   - A fixed 200ms sleep between requests, and a tqdm progress bar over the
-    (site, year) work list.
+    site list.
 """
 
 from __future__ import annotations
@@ -44,7 +53,6 @@ from tqdm import tqdm
 logger = logging.getLogger(__name__)
 
 ARCHIVE = "https://archive-api.open-meteo.com/v1/archive"
-FORECAST = "https://historical-forecast-api.open-meteo.com/v1/forecast"
 
 RAW_DIR = Path("data/raw/weather")
 
@@ -97,9 +105,9 @@ class OpenMeteoClientError(Exception):
     """Raised on a 4xx API error other than 429 (e.g. bad date range).
 
     Deliberately NOT a subclass of OpenMeteoError / retried by
-    `_request_year`'s tenacity decorator: retrying an invalid request with
-    the exact same parameters will only fail the same way five times over,
-    burning ~30s of backoff for nothing.
+    `_request_range`'s tenacity decorator: retrying an invalid request with
+    the exact same parameters will only fail the same way every time,
+    burning retry budget for nothing.
     """
 
 
@@ -109,18 +117,19 @@ class OpenMeteoClientError(Exception):
 # before that day's data has finished processing). Stay a week behind.
 ARCHIVE_AVAILABILITY_LAG_DAYS = 7
 
+# No API key is used or required -- ARCHIVE is Open-Meteo's free,
+# non-commercial endpoint. There is nothing to authenticate: no key/auth
+# header is ever added to these requests.
 
-def _cache_path(endpoint_name: str, site_type: str, site: str, year: int) -> Path:
+
+def _cache_path(site_type: str, site: str, start_date: date, end_date: date) -> Path:
     # site_type is part of the key because site names repeat across tables
     # (e.g. "Izmir"/"Diger" appear in more than one of WIND/SOLAR/LOAD/HYDRO
-    # SITES with different coordinates and variable sets); keying on name
-    # alone would let a wind-site cache file be served for a solar request.
+    # SITES with different coordinates and variable sets), and the date
+    # range is part of the key so a wider re-run doesn't silently reuse a
+    # narrower cached range.
     safe_site = site.replace(" ", "_")
-    return RAW_DIR / f"{endpoint_name}_{site_type}_{safe_site}_{year}.parquet"
-
-
-def _endpoint_name(endpoint_url: str) -> str:
-    return "archive" if endpoint_url == ARCHIVE else "forecast"
+    return RAW_DIR / f"archive_{site_type}_{safe_site}_{start_date.isoformat()}_{end_date.isoformat()}.parquet"
 
 
 def _is_rate_limited(response: requests.Response) -> bool:
@@ -149,13 +158,9 @@ def _is_rate_limited(response: requests.Response) -> bool:
 )
 def _get_with_rate_limit_wait(url: str, params: dict) -> requests.Response:
     """GET with retry for both transient connection errors (exponential
-    backoff, 5 attempts) and HTTP 429 (fixed 60s wait, 30 attempts). Used
-    both by _request_year (per site-year fetch) and directly by
-    _forecast_date_available (the archive-start binary search probe) --
-    both need protection against a transient DNS/connection blip, not just
-    against rate limiting.
+    backoff, 5 attempts) and HTTP 429 (fixed 60s wait, 30 attempts).
     """
-    response = requests.get(url, params=params, timeout=60)
+    response = requests.get(url, params=params, timeout=120)
     if _is_rate_limited(response):
         raise RateLimitError(f"429 from {url}")
     return response
@@ -167,33 +172,30 @@ def _get_with_rate_limit_wait(url: str, params: dict) -> requests.Response:
     stop=stop_after_attempt(10),
     reraise=True,
     before_sleep=lambda retry_state: logger.warning(
-        "_request_year transient failure, retrying (attempt %d/10): %s",
+        "_request_range transient failure, retrying (attempt %d/10): %s",
         retry_state.attempt_number,
         retry_state.outcome.exception(),
     ),
 )
-def _request_year(
-    endpoint_url: str, lat: float, lon: float, year: int, variables: list[str]
+def _request_range(
+    lat: float, lon: float, start_date: date, end_date: date, variables: list[str]
 ) -> dict:
-    start = date(year, 1, 1)
-    end = date(year, 12, 31)
-    if endpoint_url == ARCHIVE:
-        max_end = date.today() - timedelta(days=ARCHIVE_AVAILABILITY_LAG_DAYS)
-        end = min(end, max_end)
-        if end < start:
-            raise OpenMeteoClientError(
-                f"Requested year {year} is entirely within the ERA5 availability lag "
-                f"(no data before {max_end.isoformat()})."
-            )
+    max_end = date.today() - timedelta(days=ARCHIVE_AVAILABILITY_LAG_DAYS)
+    end_date = min(end_date, max_end)
+    if end_date < start_date:
+        raise OpenMeteoClientError(
+            f"Requested range is entirely within the ERA5 availability lag "
+            f"(no data before {max_end.isoformat()})."
+        )
     params = {
         "latitude": lat,
         "longitude": lon,
-        "start_date": start.isoformat(),
-        "end_date": end.isoformat(),
+        "start_date": start_date.isoformat(),
+        "end_date": end_date.isoformat(),
         "hourly": ",".join(variables),
         "timezone": "UTC",
     }
-    response = _get_with_rate_limit_wait(endpoint_url, params)
+    response = _get_with_rate_limit_wait(ARCHIVE, params)
     if response.status_code == 200:
         try:
             payload = response.json()
@@ -205,16 +207,14 @@ def _request_year(
             # as OpenMeteoError (retryable) with the actual body so it's
             # diagnosable from the log instead of a bare JSONDecodeError.
             raise OpenMeteoError(
-                f"{endpoint_url} returned 200 with a non-JSON body: {response.text[:200]!r}"
+                f"{ARCHIVE} returned 200 with a non-JSON body: {response.text[:200]!r}"
             ) from e
         if "hourly" not in payload:
-            raise OpenMeteoError(f"Unexpected payload from {endpoint_url}: {payload}")
+            raise OpenMeteoError(f"Unexpected payload from {ARCHIVE}: {payload}")
         return payload
     if 400 <= response.status_code < 500:
-        raise OpenMeteoClientError(
-            f"{endpoint_url} returned {response.status_code}: {response.text[:500]}"
-        )
-    raise OpenMeteoError(f"{endpoint_url} returned {response.status_code}: {response.text[:500]}")
+        raise OpenMeteoClientError(f"{ARCHIVE} returned {response.status_code}: {response.text[:500]}")
+    raise OpenMeteoError(f"{ARCHIVE} returned {response.status_code}: {response.text[:500]}")
 
 
 def _payload_to_frame(payload: dict, variables: list[str]) -> pd.DataFrame:
@@ -227,25 +227,24 @@ def _payload_to_frame(payload: dict, variables: list[str]) -> pd.DataFrame:
     return df.drop(columns=["time_utc"])
 
 
-def fetch_site_year(
-    endpoint_url: str,
+def fetch_site_range(
     site_type: str,
     site: str,
     lat: float,
     lon: float,
-    year: int,
+    start_date: date,
+    end_date: date,
     variables: list[str],
     force: bool = False,
 ) -> pd.DataFrame:
-    """Fetch (or load from cache) one site-year of hourly weather data."""
-    endpoint_name = _endpoint_name(endpoint_url)
+    """Fetch (or load from cache) one site's hourly weather for [start_date, end_date]."""
     RAW_DIR.mkdir(parents=True, exist_ok=True)
-    cache_file = _cache_path(endpoint_name, site_type, site, year)
+    cache_file = _cache_path(site_type, site, start_date, end_date)
 
     if cache_file.exists() and not force:
         return pd.read_parquet(cache_file)
 
-    payload = _request_year(endpoint_url, lat, lon, year, variables)
+    payload = _request_range(lat, lon, start_date, end_date, variables)
     df = _payload_to_frame(payload, variables)
     df.to_parquet(cache_file, index=False)
     time.sleep(REQUEST_SLEEP_SECONDS)
@@ -253,97 +252,73 @@ def fetch_site_year(
 
 
 def fetch_sites(
-    endpoint_url: str,
     site_type: str,
     sites: dict[str, dict[str, float]],
     variables: list[str],
-    start_year: int,
-    end_year: int,
+    start_date: date,
+    end_date: date,
     force: bool = False,
 ) -> dict[str, pd.DataFrame]:
-    """Fetch all (site, year) combinations for a site table, concatenated per site.
+    """Fetch the full [start_date, end_date] range for every site in a table.
 
     `site_type` (e.g. "wind"/"solar"/"load"/"hydro") is part of the cache
     key: site names repeat across WIND_SITES/SOLAR_SITES/LOAD_SITES/
     HYDRO_SITES with different coordinates and variable sets, so caching on
     name alone would serve the wrong table's data.
 
-    Returns {site_name: DataFrame} with one row per hour across [start_year, end_year].
+    One request per site (not per site-year): returns {site_name: DataFrame}.
     """
-    results: dict[str, list[pd.DataFrame]] = {name: [] for name in sites}
-    work = [
-        (site, year)
-        for site in sites
-        for year in range(start_year, end_year + 1)
-    ]
-    for site, year in tqdm(work, desc=f"fetch {site_type}/{_endpoint_name(endpoint_url)}"):
+    results: dict[str, pd.DataFrame] = {}
+    for site in tqdm(sites, desc=f"fetch {site_type}/archive"):
         coord = sites[site]
-        df = fetch_site_year(
-            endpoint_url, site_type, site, coord["lat"], coord["lon"], year, variables, force=force
+        results[site] = fetch_site_range(
+            site_type, site, coord["lat"], coord["lon"], start_date, end_date, variables, force=force
         )
-        results[site].append(df)
-    return {
-        site: pd.concat(frames, ignore_index=True).sort_values("Datetime").reset_index(drop=True)
-        for site, frames in results.items()
-        if frames
-    }
+    return results
 
 
-def find_forecast_archive_start(
-    probe_lat: float = 39.93,
-    probe_lon: float = 32.86,
-    earliest_candidate: date = date(2015, 1, 1),
-    latest_candidate: date = date(2022, 12, 31),
-) -> date:
-    """Binary-search the earliest date the FORECAST endpoint has data for.
-
-    We don't know in advance how far back historical-forecast-api's archive
-    goes. First try a single probe at 2019-01-01; if that fails, binary
-    search within [earliest_candidate, latest_candidate] for the first date
-    that returns a valid (non-empty) response.
-    """
-    probe_date = date(2019, 1, 1)
-    if _forecast_date_available(probe_lat, probe_lon, probe_date):
-        logger.info("FORECAST endpoint has data at probe date %s; searching earlier bound.", probe_date)
-        latest_candidate = probe_date
-    else:
-        logger.info("FORECAST endpoint has no data at probe date %s; searching later bound.", probe_date)
-        earliest_candidate = probe_date + timedelta(days=1)
-
-    lo, hi = earliest_candidate, latest_candidate
-    # Invariant: data is NOT available at lo-1 (or lo is the true floor),
-    # and IS available at hi, by the time we stop.
-    if not _forecast_date_available(probe_lat, probe_lon, hi):
-        raise OpenMeteoError(
-            f"FORECAST endpoint has no data even at upper bound {hi}; "
-            "widen latest_candidate."
-        )
-    while lo < hi:
-        mid = lo + (hi - lo) // 2
-        if _forecast_date_available(probe_lat, probe_lon, mid):
-            hi = mid
-        else:
-            lo = mid + timedelta(days=1)
-    logger.info("FORECAST endpoint archive starts at %s.", lo)
-    return lo
-
-
-def _forecast_date_available(lat: float, lon: float, day: date) -> bool:
-    params = {
-        "latitude": lat,
-        "longitude": lon,
-        "start_date": day.isoformat(),
-        "end_date": day.isoformat(),
-        "hourly": "temperature_2m",
-        "timezone": "UTC",
-    }
-    try:
-        response = _get_with_rate_limit_wait(FORECAST, params)
-    except RateLimitError:
-        raise
-    if response.status_code != 200:
-        return False
-    payload = response.json()
-    times = payload.get("hourly", {}).get("time", [])
-    values = payload.get("hourly", {}).get("temperature_2m", [])
-    return len(times) > 0 and any(v is not None for v in values)
+# ---------------------------------------------------------------------------
+# Dropped per updated requirements: FORECAST (historical-forecast-api)
+# support, used only to compute weather-forecast-error features. Kept here,
+# commented out, purely as a reference for the request shape and the
+# archive-start binary search, in case a future revision reinstates it.
+# ---------------------------------------------------------------------------
+#
+# FORECAST = "https://historical-forecast-api.open-meteo.com/v1/forecast"
+#
+# def find_forecast_archive_start(
+#     probe_lat: float = 39.93,
+#     probe_lon: float = 32.86,
+#     earliest_candidate: date = date(2015, 1, 1),
+#     latest_candidate: date = date(2022, 12, 31),
+# ) -> date:
+#     """Binary-search the earliest date the FORECAST endpoint has data for."""
+#     probe_date = date(2019, 1, 1)
+#     if _forecast_date_available(probe_lat, probe_lon, probe_date):
+#         latest_candidate = probe_date
+#     else:
+#         earliest_candidate = probe_date + timedelta(days=1)
+#     lo, hi = earliest_candidate, latest_candidate
+#     if not _forecast_date_available(probe_lat, probe_lon, hi):
+#         raise OpenMeteoError(f"FORECAST endpoint has no data even at upper bound {hi}.")
+#     while lo < hi:
+#         mid = lo + (hi - lo) // 2
+#         if _forecast_date_available(probe_lat, probe_lon, mid):
+#             hi = mid
+#         else:
+#             lo = mid + timedelta(days=1)
+#     return lo
+#
+# def _forecast_date_available(lat: float, lon: float, day: date) -> bool:
+#     params = {
+#         "latitude": lat, "longitude": lon,
+#         "start_date": day.isoformat(), "end_date": day.isoformat(),
+#         "hourly": "temperature_2m", "timezone": "UTC",
+#     }
+#     response = _get_with_rate_limit_wait(FORECAST, params)
+#     if response.status_code != 200:
+#         return False
+#     payload = response.json()
+#     times = payload.get("hourly", {}).get("time", [])
+#     values = payload.get("hourly", {}).get("temperature_2m", [])
+#     return len(times) > 0 and any(v is not None for v in values)

@@ -54,9 +54,8 @@ NEW_WEATHER_COLUMNS = [
     "extreme_heat_flag", "extreme_cold_flag",
     "precip_bw", "snowfall_bw", "snow_depth_bw", "temp_basin_bw",
     "precip_bw_roll24", "precip_bw_roll168", "precip_bw_roll720", "snowmelt_proxy_bw",
-    "wind_cf_wx_error", "solar_cf_wx_error", "temp_pw_wx_error",
-    "wind_cf_wx_error_lag24", "wind_cf_wx_error_roll168_mean", "wind_cf_wx_error_roll168_std",
-    "weather_source_is_reanalysis",
+    # wx_error / weather_source_is_reanalysis columns removed: build.py now
+    # fetches ARCHIVE only (no FORECAST comparison), see weather/fetch.py.
 ]
 
 

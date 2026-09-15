@@ -9,3 +9,10 @@ data/raw/weather/
 
 # Pipeline output (regenerable via `python -m weather.build`)
 data/processed/
+
+# Third-party reference dataset (Global Energy Monitor tracker, ~28MB) used
+# once to derive weather/coords.py's real capacity-weighted site tables.
+# Not read by the pipeline at runtime -- coords.py has the derived results
+# hardcoded -- so it's kept locally but not version-controlled. Remove this
+# line (and `git add` it) if you want it tracked instead.
+data/santral koordinat/

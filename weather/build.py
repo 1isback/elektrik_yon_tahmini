@@ -6,6 +6,14 @@ CLI:
         --input data/processed/dataset.parquet \\
         --output data/processed/dataset_wx.parquet
 
+Uses only the Historical Weather (ARCHIVE) endpoint -- see weather.fetch's
+module docstring. No API key is used or required. Each site is fetched in a
+single request covering the whole date range, not one request per year;
+weather.aggregate's wx-error feature set (which compared ARCHIVE against a
+second FORECAST fetch) is consequently not produced by this pipeline
+anymore -- aggregate_wx_error still exists in weather/aggregate.py but is
+unused here.
+
 Notes on the existing dataset used in this project:
   - The merged dataset actually ships as data/birlesik_veriseti.csv (";"
     separated) with a `DatetimeSaat` column (not `Datetime`), naive TR-local
@@ -31,7 +39,6 @@ from weather.aggregate import (
     aggregate_load,
     aggregate_solar,
     aggregate_wind,
-    aggregate_wx_error,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -95,92 +102,47 @@ def _write_dataset(df: pd.DataFrame, path: Path) -> None:
 
 
 def _fetch_and_aggregate_domain(
-    endpoint_url: str,
     site_type: str,
     sites: dict,
     variable_key: str,
-    start_year: int,
-    end_year: int,
+    start_date,
+    end_date,
     aggregate_fn,
     **aggregate_kwargs,
 ) -> pd.DataFrame:
-    site_frames = fetch.fetch_sites(
-        endpoint_url, site_type, sites, fetch.VARIABLES[variable_key], start_year, end_year
-    )
+    site_frames = fetch.fetch_sites(site_type, sites, fetch.VARIABLES[variable_key], start_date, end_date)
     return aggregate_fn(site_frames, sites, **aggregate_kwargs)
 
 
 def build_weather_features(start: pd.Timestamp, end: pd.Timestamp, train_end: pd.Timestamp | None) -> pd.DataFrame:
-    """Fetch + aggregate all weather features for [start, end], from both
-    ARCHIVE (ERA5 reanalysis) and FORECAST (archived operational NWP), and
-    combine them into one feature frame keyed by Datetime.
+    """Fetch + aggregate all weather features for [start, end] from the
+    ARCHIVE (ERA5 reanalysis) endpoint, combined into one feature frame
+    keyed by Datetime.
 
-    Because of the UTC->TR +3h shift in weather.fetch, requesting only
-    start.year..end.year would leave the first 3 local hours of `start`
-    missing (there is no prior year fetched to supply them); fetching one
-    extra year before start.year and trimming to [start, end] avoids that.
+    One request per site for the ENTIRE range (not one request per year --
+    see weather.fetch's module docstring for why). Because of the UTC->TR
+    +3h shift, requesting exactly [start, end] in UTC would leave the first
+    3 local hours of `start` missing; fetching from one day earlier and
+    trimming back to [start, end] avoids that.
     """
-    fetch_start_year = start.year - 1
-    fetch_end_year = end.year
+    fetch_start_date = (start - pd.Timedelta(days=1)).date()
+    fetch_end_date = end.date()
 
-    forecast_floor = fetch.find_forecast_archive_start()
-    forecast_start_year = max(fetch_start_year, forecast_floor.year)
-
-    logger.info("Fetching+aggregating ARCHIVE (ERA5) domains %d-%d", fetch_start_year, fetch_end_year)
-    wind_era5 = _fetch_and_aggregate_domain(
-        fetch.ARCHIVE, "wind", coords.WIND_SITES, "wind", fetch_start_year, fetch_end_year, aggregate_wind
+    logger.info("Fetching+aggregating ARCHIVE (ERA5) domains %s to %s", fetch_start_date, fetch_end_date)
+    wind = _fetch_and_aggregate_domain(
+        "wind", coords.WIND_SITES, "wind", fetch_start_date, fetch_end_date, aggregate_wind
     )
-    solar_era5 = _fetch_and_aggregate_domain(
-        fetch.ARCHIVE, "solar", coords.SOLAR_SITES, "solar", fetch_start_year, fetch_end_year, aggregate_solar
+    solar = _fetch_and_aggregate_domain(
+        "solar", coords.SOLAR_SITES, "solar", fetch_start_date, fetch_end_date, aggregate_solar
     )
-    load_era5 = _fetch_and_aggregate_domain(
-        fetch.ARCHIVE,
-        "load",
-        coords.LOAD_SITES,
-        "load",
-        fetch_start_year,
-        fetch_end_year,
-        aggregate_load,
-        train_end=train_end,
+    load = _fetch_and_aggregate_domain(
+        "load", coords.LOAD_SITES, "load", fetch_start_date, fetch_end_date, aggregate_load, train_end=train_end
     )
-    hydro_era5 = _fetch_and_aggregate_domain(
-        fetch.ARCHIVE, "hydro", coords.HYDRO_SITES, "hydro", fetch_start_year, fetch_end_year, aggregate_hydro
+    hydro = _fetch_and_aggregate_domain(
+        "hydro", coords.HYDRO_SITES, "hydro", fetch_start_date, fetch_end_date, aggregate_hydro
     )
 
-    features = wind_era5.join(solar_era5).join(load_era5).join(hydro_era5)
-
-    if forecast_start_year <= fetch_end_year:
-        logger.info(
-            "Fetching+aggregating FORECAST (archived NWP) domains %d-%d for wx-error features",
-            forecast_start_year,
-            fetch_end_year,
-        )
-        wind_fcst = _fetch_and_aggregate_domain(
-            fetch.FORECAST, "wind", coords.WIND_SITES, "wind", forecast_start_year, fetch_end_year, aggregate_wind
-        )
-        solar_fcst = _fetch_and_aggregate_domain(
-            fetch.FORECAST, "solar", coords.SOLAR_SITES, "solar", forecast_start_year, fetch_end_year, aggregate_solar
-        )
-        load_fcst = _fetch_and_aggregate_domain(
-            fetch.FORECAST,
-            "load",
-            coords.LOAD_SITES,
-            "load",
-            forecast_start_year,
-            fetch_end_year,
-            aggregate_load,
-            train_end=train_end,
-        )
-        fcst_combined = wind_fcst.join(solar_fcst).join(load_fcst)
-        era5_combined = wind_era5.join(solar_era5).join(load_era5)
-        wx_error = aggregate_wx_error(era5_combined, fcst_combined)
-        features = features.join(wx_error)
-    else:
-        logger.warning(
-            "FORECAST endpoint has no coverage before %d; skipping weather-forecast-error features entirely.",
-            forecast_start_year,
-        )
-
+    features = wind.join(solar).join(load).join(hydro)
     features = features.loc[(features.index >= start) & (features.index <= end)]
     return features
 
