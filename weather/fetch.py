@@ -253,6 +253,14 @@ def _request_range(
         "end_date": end_date.isoformat(),
         "hourly": ",".join(variables),
         "timezone": "UTC",
+        # Open-Meteo defaults wind_speed_unit to km/h. weather.aggregate's
+        # power curve (cut-in/rated/cutout at 3/12/25) assumes m/s -- without
+        # this, wind speeds arrive ~3.6x too large, so "cutout" (>=25) fires
+        # constantly on perfectly ordinary wind and inverts the capacity
+        # factor signal (confirmed: raw wind_speed_100m correlates with
+        # ruzgar_urt at 0.4-0.8 per site, but the mis-united wind_cf_proxy
+        # correlated at -0.05 to -0.50).
+        "wind_speed_unit": "ms",
     }
     if tier == "customer":
         url = CUSTOMER_ARCHIVE
