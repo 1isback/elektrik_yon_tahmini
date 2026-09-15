@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 data/~$*.xlsx
+.env
 .claude/scheduled_tasks.lock
 
 # Open-Meteo raw cache (regenerable via weather.fetch, idempotent)
