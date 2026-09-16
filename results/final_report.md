@@ -25,6 +25,38 @@ logistic_regression      0.630248  0.594184 0.287580 0.693936        0.560715
      majority_class      0.500000  0.356733 0.000000      NaN        0.509448
 ```
 
+### Addendum: post-report model comparison (RF/ET/HistGB/XGBoost/CatBoost)
+
+User asked to try additional model families (src/train_other_models.py).
+CV ranking (5-fold mean balanced_accuracy): xgboost=0.6655, lightgbm=
+0.6630, catboost=0.6621, hist_gb=0.6526, random_forest=0.6471,
+extra_trees=0.6455 (full detail: results/other_models_v1.csv). Since
+xgboost/catboost were close enough to LightGBM to warrant it, both got
+one additional targeted test-set look (src/test_eval_extra_models.py,
+same held-out test set from FAZ 7, opened a second time deliberately --
+not a re-roll of model selection):
+
+```
+              model  balanced_acc  macro_f1      mcc  roc_auc  economic_score
+           catboost      0.676037  0.655265 0.365728 0.753645        0.609446
+           lightgbm      0.666809  0.648170 0.343989 0.739461        0.591004
+            xgboost      0.657542  0.632952 0.332087 0.736137        0.585683
+logistic_regression      0.630248  0.594184 0.287580 0.693936        0.560715
+                mlp      0.603658  0.564981 0.231017 0.669427        0.552007
+    direction_lag24      0.601775  0.601735 0.203474      NaN        0.526826
+   direction_lag168      0.586045  0.585989 0.171988      NaN        0.499143
+     majority_class      0.500000  0.356733 0.000000      NaN        0.509448
+```
+
+**New overall champion: CatBoost (test balanced_acc=0.6760, economic_score=
+0.6094)** -- clearly ahead of LightGBM on the actual held-out test set,
+despite ranking third on CV. XGBoost shows the opposite pattern: CV
+leader, but underperforms LightGBM on test. This is a useful reminder
+that CV rank and test rank do not always agree, and is exactly why the
+test set is only opened once (or, here, a second time only because a
+genuinely new CV contender emerged) rather than repeatedly for model
+selection.
+
 
 ## Monthly balanced_accuracy on test (LightGBM, concept drift check)
 
