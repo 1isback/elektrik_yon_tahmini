@@ -1,0 +1,6 @@
+model,best_balanced_acc,best_params
+xgboost,0.6654624712473967,"{'n_estimators': 300, 'learning_rate': 0.04344320166577353, 'max_depth': 4, 'min_child_weight': 154, 'subsample': 0.6669064752501805, 'colsample_bytree': 0.7876282878584931, 'reg_alpha': 1.2842283277092426e-06, 'reg_lambda': 0.0005913538131647879}"
+catboost,0.6621081945077947,"{'iterations': 2898, 'learning_rate': 0.01373054887488501, 'depth': 6, 'l2_leaf_reg': 7.0509125072775705}"
+hist_gb,0.6525744556473498,"{'max_iter': 234, 'learning_rate': 0.012210896224245501, 'max_leaf_nodes': 244, 'max_depth': 8, 'min_samples_leaf': 169, 'l2_regularization': 2.216921862759441e-08}"
+random_forest,0.647095639112941,"{'n_estimators': 581, 'max_depth': 15, 'min_samples_leaf': 50, 'max_features': 0.3}"
+extra_trees,0.6454795916794068,"{'n_estimators': 362, 'max_depth': 12, 'min_samples_leaf': 46, 'max_features': 1.0}"

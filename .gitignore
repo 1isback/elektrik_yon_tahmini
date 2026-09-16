@@ -32,3 +32,4 @@ checkpoints/
 *.pt
 *.pkl
 *.log
+catboost_info/
