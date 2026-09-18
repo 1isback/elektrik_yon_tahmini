@@ -19,6 +19,7 @@ CLI:
 from __future__ import annotations
 
 import logging
+import pickle
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +43,8 @@ RECENT_MONTHS = 18
 N_TRIALS = 30
 STORAGE = "sqlite:///studies/layer2_recent_v1.db"
 STUDY_NAME = "layer2_recent_v1"
+MODEL_PATH = Path("data/processed/layer2_recent_model.pkl")
+GATE_HOURS_AHEAD = 3  # apply this model's prediction only when hours_ahead <= this; defer to layer 1 alone otherwise
 
 
 def _fit_fold(params: dict, df: pd.DataFrame, train_hours: pd.DatetimeIndex, val_hours: pd.DatetimeIndex):
@@ -129,8 +132,36 @@ def run() -> None:
         pl1 = (df.loc[lead_mask, "layer1_oof_prob_yal"] >= 0.5).astype(int)
         logger.info("  lead=%2dh  n=%5d  layer2=%.4f  layer1=%.4f", lead, lead_mask.sum(), balanced_accuracy_score(yt, pl2), balanced_accuracy_score(yt, pl1))
 
+    # --- Gated evaluation: layer2 for hours_ahead<=GATE_HOURS_AHEAD, else layer1 alone ---
+    gated_pred = np.where(
+        df.loc[test_mask, "hours_ahead"] <= GATE_HOURS_AHEAD,
+        pipe.predict(X_test),
+        (X_test["layer1_oof_prob_yal"] >= 0.5).astype(int),
+    )
+    gated_bacc = balanced_accuracy_score(y_test, gated_pred)
+    logger.info(
+        "GATED system (layer2 for <=%dh, layer1 alone beyond): balanced_acc=%.4f (vs layer1-alone-everywhere=%.4f)",
+        GATE_HOURS_AHEAD, gated_bacc, test_baseline_bacc,
+    )
+
     Path("results").mkdir(exist_ok=True)
     study.trials_dataframe().to_csv("results/layer2_recent_v1.csv", index=False)
+
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(MODEL_PATH, "wb") as f:
+        pickle.dump({"pipeline": pipe, "gate_hours_ahead": GATE_HOURS_AHEAD, "feature_cols": FEATURE_COLS}, f)
+    logger.info("Wrote %s", MODEL_PATH)
+
+
+def predict_gated(model_bundle: dict, row: pd.Series) -> int:
+    """Production decision rule: apply the layer-2 meta-model only within
+    its verified-useful horizon (hours_ahead <= gate_hours_ahead); defer
+    to layer 1 alone beyond that, per the lead-time breakdown above.
+    """
+    if row["hours_ahead"] > model_bundle["gate_hours_ahead"]:
+        return int(row["layer1_oof_prob_yal"] >= 0.5)
+    proba = model_bundle["pipeline"].predict_proba(row[model_bundle["feature_cols"]].to_frame().T)[0, 1]
+    return int(proba >= 0.5)
 
 
 if __name__ == "__main__":
