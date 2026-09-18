@@ -1,7 +1,7 @@
 {
   "version": "v1",
-  "created": "2026-09-15",
-  "note": "FAZ 8 pipeline output: weather+calendar+kgup+target_hist+market+external features, 2020-01-01..2026-08-27",
+  "created": "2026-09-18",
+  "note": "FAZ 8 pipeline output plus layer1_oof (out-of-fold CatBoost predictions for layer-2 meta-model training)",
   "files": {
     "features_X.parquet": {
       "sha256": "218e6b2f8431f405ca69c34d3908e98c338b10a4f708e9918fa64dd640362762",
@@ -20,6 +20,12 @@
       "rows": 58344,
       "cols": 272,
       "bytes": 69819779
+    },
+    "layer1_oof.parquet": {
+      "sha256": "c7698808976cbd4ee6178cd8ee913d9847839eb82558e10dd4589f91b9419263",
+      "rows": 58344,
+      "cols": 3,
+      "bytes": 1000307
     }
   }
 }
