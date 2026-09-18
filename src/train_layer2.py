@@ -31,6 +31,7 @@ from catboost import CatBoostClassifier
 from optuna.samplers import TPESampler
 from sklearn.metrics import balanced_accuracy_score
 
+from src.data_io import load_verified
 from src.runtime import setup_threads
 from src.splits import EMBARGO_HOURS, walk_forward_splits, validate_splits
 
@@ -54,10 +55,27 @@ STUDY_NAME = "layer2_catboost_v1"
 
 
 def load_data() -> tuple[pd.DataFrame, pd.DatetimeIndex, list, pd.DatetimeIndex]:
+    """IMPORTANT: the test boundary here MUST be the same one every other
+    model in this project uses (src.splits.walk_forward_splits on the
+    full features_X index) -- NOT recomputed on this table's unique_hours,
+    which is missing fold-1's ~9465-hour OOF gap (see src/layer1_oof.py).
+    Recomputing test_frac=0.15 on that shorter index silently shifts the
+    test start by about 2 months (verified: 2025-10-26 instead of the
+    canonical 2025-08-28), which would make every layer-2-vs-layer-1 test
+    comparison invalid. Folds for CV are still built fresh here, over
+    just the OOF-covered pool, since that part doesn't need to match
+    anything external.
+    """
     df = pd.read_parquet(DATA_PATH)
     df["Datetime"] = pd.to_datetime(df["Datetime"])
     unique_hours = pd.DatetimeIndex(sorted(df["Datetime"].unique()))
-    folds, test_idx = walk_forward_splits(unique_hours)
+
+    X, _, _ = load_verified("features_X.parquet")
+    full_index = pd.DatetimeIndex(sorted(pd.to_datetime(X["Datetime"])))
+    _canonical_folds, test_idx = walk_forward_splits(full_index)
+
+    pool_hours = unique_hours[unique_hours < test_idx.min()]
+    folds, _empty = walk_forward_splits(pool_hours, test_frac=0.0)
     validate_splits(folds, test_idx)
     return df, unique_hours, folds, test_idx
 
