@@ -1,7 +1,7 @@
 {
   "version": "v1",
   "created": "2026-09-18",
-  "note": "FAZ 8 pipeline output plus layer1_oof (out-of-fold CatBoost predictions for layer-2 meta-model training)",
+  "note": "FAZ 8 pipeline output plus layer1_oof and layer2_training (layer-2 meta-model dataset)",
   "files": {
     "features_X.parquet": {
       "sha256": "218e6b2f8431f405ca69c34d3908e98c338b10a4f708e9918fa64dd640362762",
@@ -26,6 +26,12 @@
       "rows": 58344,
       "cols": 3,
       "bytes": 1000307
+    },
+    "layer2_training.parquet": {
+      "sha256": "e8bb198e5612e66cbb5326bac9bf397ea6ab1d5ec33e42bae5ae9a3df87e66db",
+      "rows": 341922,
+      "cols": 13,
+      "bytes": 9701018
     }
   }
 }
