@@ -6,6 +6,17 @@ data/~$*.xlsx
 .eptr2-tgt
 .claude/scheduled_tasks.lock
 
+# The consolidated dataset (final_dataset.csv/.xlsx, birlesik_veriseti.csv/.xlsx)
+# is kept OUT of the repo entirely, on request -- these run up to ~170MB, well
+# past GitHub's 100MB hard per-file limit, so they could never be pushed
+# anyway. Regenerate final_dataset.* from data/processed/dataset_full.parquet
+# (pandas to_csv/to_excel); birlesik_veriseti.* is the epias/weather
+# pipeline's own output (see epias/*.py, weather/build.py). Also purged from
+# git history with git-filter-repo before the first push, since simply
+# ignoring them now would leave old copies reachable in earlier commits.
+data/*.csv
+data/*.xlsx
+
 # Raw per-source caches (Open-Meteo, EPİAŞ, FX/Brent -- all regenerable via
 # weather.fetch / epias.fetch / external.fetch, idempotent) and the built
 # pipeline output (regenerable via `python -m src.build`). None of this is
