@@ -83,28 +83,33 @@ def _date_chunks(start_date: date, end_date: date, max_days: int = MAX_DAYS_PER_
         retry_state.outcome.exception(),
     ),
 )
-def _call(eptr, service_key: str, start_date: date, end_date: date) -> pd.DataFrame:
-    return eptr.call(service_key, start_date=str(start_date), end_date=str(end_date))
+def _call(eptr, service_key: str, start_date: date, end_date: date, **extra_params) -> pd.DataFrame:
+    return eptr.call(service_key, start_date=str(start_date), end_date=str(end_date), **extra_params)
 
 
-def _fetch_chunked(service_key: str, start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
+def _fetch_chunked(service_key: str, start_date: date, end_date: date, force: bool = False, **extra_params) -> pd.DataFrame:
     """Chunked + cached fetch. A short sleep after every real (non-cached)
     API call keeps well under EPİAŞ's observed 80 req/min throttle -- the
     dataset's full 2020-2026 range needs ~25 chunks per service, and
     running several services back-to-back without pacing was seen to
     exhaust the retry budget on 429s (see git history around FAZ 7).
+
+    extra_params: passed straight through to eptr.call() (e.g. region_id,
+    message_type_id for "mms") and folded into the cache filename so
+    different param combinations never collide.
     """
     RAW_DIR.mkdir(parents=True, exist_ok=True)
+    param_suffix = "".join(f"_{k}{v}" for k, v in sorted(extra_params.items()))
     eptr = None
     frames = []
     for chunk_start, chunk_end in _date_chunks(start_date, end_date):
-        cache_file = RAW_DIR / f"{service_key}_{chunk_start.isoformat()}_{chunk_end.isoformat()}.parquet"
+        cache_file = RAW_DIR / f"{service_key}{param_suffix}_{chunk_start.isoformat()}_{chunk_end.isoformat()}.parquet"
         if cache_file.exists() and not force:
             frames.append(pd.read_parquet(cache_file))
             continue
         if eptr is None:
             eptr = _get_client()
-        df = _call(eptr, service_key, chunk_start, chunk_end)
+        df = _call(eptr, service_key, chunk_start, chunk_end, **extra_params)
         df.to_parquet(cache_file, index=False)
         frames.append(df)
         time.sleep(1.0)
@@ -252,6 +257,43 @@ def fetch_ancillary(service_key: str, start_date: date, end_date: date, force: b
     "anc-sfk" (secondary price). Datetime-indexed (TR local).
     """
     return _add_datetime_column(_fetch_chunked(service_key, start_date, end_date, force=force))
+
+
+MMS_MESSAGE_TYPE = {"ariza": 0, "bakim": 2}
+
+
+def fetch_mms(start_date: date, end_date: date, message_type: str, force: bool = False) -> pd.DataFrame:
+    """Piyasa Mesaj Sistemi (Market Message System / UMM): power-plant
+    outage ("ariza", message_type_id=0) or planned-maintenance ("bakim",
+    message_type_id=2) case records for the whole country (region_id=1,
+    Turkey's only region in this service -- verified via mms-region-list).
+
+    Returns CASE-level rows (caseStartDate/caseEndDate spans, orgName,
+    powerPlantName, uevcbName, operatorPower, capacityAtCaseTime, reason,
+    id, uevcbId, faultDetails), NOT an hourly series -- this is a
+    fundamentally different shape from the other fetch_* functions here
+    (event records, not one row per hour), so _add_datetime_column does
+    not apply. faultDetails is a nested list of {hour, remainingCapacity,
+    preFaultPower, faultCausedPowerLoss, faultCausedEnergyLoss} dicts,
+    already computed by EPIAS itself -- see mms_to_hourly_capacity_loss()
+    for turning this into an hourly nationwide capacity-loss series.
+
+    Timing/regulatory notes (relevant for how often to poll this live,
+    not for this historical-backfill fetch itself): "ariza" notices can
+    only be filed for the SAME day (or, after 22:00 local, also for the
+    next day) -- new ones can appear at any hour as real breakdowns
+    happen, so a live/serving use of this needs frequent (e.g. hourly)
+    polling to stay current. "bakim" notices must be filed at least 2
+    days ahead of the maintenance start, so maintenance info for the
+    next 1-2 days is guaranteed already complete whenever this is
+    queried -- a daily poll is enough for that one.
+    """
+    if message_type not in MMS_MESSAGE_TYPE:
+        raise ValueError(f"message_type must be one of {list(MMS_MESSAGE_TYPE)}, got {message_type!r}")
+    return _fetch_chunked(
+        "mms", start_date, end_date, force=force,
+        region_id=1, message_type_id=MMS_MESSAGE_TYPE[message_type],
+    )
 
 
 def fetch_bpm_up(start_date: date, end_date: date, force: bool = False) -> pd.DataFrame:
